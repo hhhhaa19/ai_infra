@@ -114,9 +114,128 @@ inline bool launch_attn_naive(const float* Q, const float* K, const float* V, fl
     return true;
 }
 
-// ───────────── 第 2 版：FlashAttention v1（11-26 再写）─────────────
-// 按块读 K、V，S 只在片上存在，用 online softmax 把每块的结果合并进 O。
+// ───────────── 第 2 版：FlashAttention v1，一个线程负责 Q 的一行 ─────────────
+// grid  = (⌈N/BR⌉, B·Hq)：blockIdx.x 选 Q 的哪 BR 行（一条横带），blockIdx.y = b·Hq + h 选哪个头。
+// block = BR 个线程：线程 t 负责第 qi = blockIdx.x·BR + t 个 query（S 的第 qi 行）。
+// 每个线程在寄存器里维护自己这一行的 m、l、o[D]（o 是还没除以 l 的加权和 Õ）。
+// 沿 K/V 每次走 BC 行（一块），一共 ⌈N/BC⌉ 步：
+//   ① BR 个线程一起把 K、V 的这 BC 行搬进 Ks、Vs（越界的行填 0）→ __syncthreads()
+//   ② 我这一行的 BC 个分数：s[j] = scale · (Qs 第 t 行 · Ks 第 j 行)
+//      key 编号 kj = k0 + j：kj ≥ N（越界）或 causal 且 kj > qi 时 s[j] = -INFINITY
+//   ③ online softmax 更新（和手算一样）：
+//      m_new = max(m, max_j s[j])；alpha = exp(m − m_new)；p_j = exp(s[j] − m_new)
+//      l = l·alpha + Σ_j p_j；  o[c] = o[c]·alpha + Σ_j p_j · Vs[j][c]；  m = m_new
+//   ④ __syncthreads()：大家都算完，下一轮才能覆盖 Ks、Vs
+// 最后：qi < N 的线程写 O 的第 qi 行 = o[c] / l。
+// 说明：第 0 块里总有 kj = 0 ≤ qi，所以第 0 块之后 m 一定是实数，后面不会出现 -inf − (-inf)。
+//
+// shared memory 用动态的（d = 128 时超过 48 KB，launch 里申请），一维数组自己算下标：
+//   Qs[r][c] → Qs[r * D + c]          按行存（申请了 BR·(D+1)，只用 BR·D）；读的时候相邻线程相隔 D → bank conflict，之后优化
+//   Ks[j][c] → Ks[j * D + c]          所有线程同时读同一个地址 → 广播，不冲突
+//   Vs[j][c] → Vs[j * D + c]
+// D、BR、BC 都是编译期常量：o[D]、s[BC] 的下标循环要 #pragma unroll，才能留在寄存器里。
+template <int D, int BR, int BC>
+__global__ void flash_v1(const float* __restrict__ Q, const float* __restrict__ K, const float* __restrict__ V,
+                         float* __restrict__ O, int N, int Hq, int Hkv, int group, float scale, bool causal) {
+    extern __shared__ float smem[];
+    float* Qs = smem;                    // [BR][D+1]
+    float* Ks = Qs + BR * (D + 1);       // [BC][D]
+    float* Vs = Ks + BC * D;             // [BC][D]
+
+    const int t  = threadIdx.x;
+    
+    const int qi = blockIdx.x * BR + t;  // 我负责的 query 编号
+    const int b  = blockIdx.y / Hq;
+    const int h  = blockIdx.y % Hq;
+    const float* Qh = Q + (size_t(b) * Hq  + h)         * N * D;
+    const float* Kh = K + (size_t(b) * Hkv + h / group) * N * D;
+    const float* Vh = V + (size_t(b) * Hkv + h / group) * N * D;
+    float*       Oh = O + (size_t(b) * Hq  + h)         * N * D;
+
+    // ⓪ 大家一起把 Q 的这 BR 行（显存里连续 BR·D 个数）原样搬进 Qs，和搬 K/V 一样：线程 t 搬第 t、t+BR、… 个
+    //    搬完 Qs 按行存：线程 t 的 q 的第 d 维在 Qs[t*D + d]
+    const int q0 = blockIdx.x * BR;      // 这条横带从 Q 的第几行开始
+    for (int r = 0; r < D; ++r) {        // BR·D 个数 ÷ BR 个线程 = 每人 D 个
+        int idx = t + r * BR;
+        Qs[idx] = (q0 + idx / D < N) ? Qh[size_t(q0) * D + idx] : 0.0f;
+    }
+    // （这里不用单独同步：下面第一次读 Qs 之前，① 后面的 __syncthreads() 已经等过了）
+
+    float m = -INFINITY, l = 0.0f;
+    float o[D];
+    #pragma unroll
+    for (int c = 0; c < D; ++c) o[c] = 0.0f;
+
+    for (int k0 = 0; k0 < N; k0 += BC) {
+        // ① 一起搬这一块 K、V：BC·D 个数，每人 BC·D/BR 个；越界的行填 0
+        for (int r = 0; r < BC * D / BR; ++r) {
+            int idx = t + r * BR;
+            bool ok = (k0 + idx / D < N);
+            Ks[idx] = ok ? Kh[size_t(k0) * D + idx] : 0.0f;
+            Vs[idx] = ok ? Vh[size_t(k0) * D + idx] : 0.0f;
+        }
+        __syncthreads();
+
+        // ② 我这一行的 BC 个分数，存在寄存器 s[] 里；顺便求出这块的最大值
+        float s[BC];
+        float m_new = m;
+        #pragma unroll
+        for (int j = 0; j < BC; ++j) {
+            float dot = 0.0f;
+            #pragma unroll
+            for (int d = 0; d < D; ++d) dot += Qs[t * D + d] * Ks[j * D + d];
+            int kj = k0 + j;                                     // 这是第几个 key
+            s[j] = (kj >= N || (causal && kj > qi)) ? -INFINITY : dot * scale;
+            m_new = fmaxf(m_new, s[j]);
+        }
+
+        // ③ online softmax 更新（和手算一样）
+        float alpha = expf(m - m_new);                           // 第一块时 m = -inf → alpha = 0，o、l 本来就是 0
+        l *= alpha;
+        #pragma unroll
+        for (int j = 0; j < BC; ++j) {
+            s[j] = expf(s[j] - m_new);                           // s 就地变成权重 p_j（被遮掉的 -inf → 0）
+            l += s[j];
+        }
+        #pragma unroll
+        for (int c = 0; c < D; ++c) {
+            float acc = o[c] * alpha;
+            #pragma unroll
+            for (int j = 0; j < BC; ++j) acc += s[j] * Vs[j * D + c];
+            o[c] = acc;
+        }
+        m = m_new;
+
+        // ④ 大家都算完，下一轮才能覆盖 Ks、Vs
+        __syncthreads();
+    }
+
+    // ⑤ 写回 O 的第 qi 行
+    if (qi < N) {
+        float inv = 1.0f / l;
+        #pragma unroll
+        for (int c = 0; c < D; ++c) Oh[size_t(qi) * D + c] = o[c] * inv;
+    }
+}
+
+template <int D>
+inline bool launch_flash_d(const float* Q, const float* K, const float* V, float* O,
+                           const AttnShape& sh, cudaStream_t s) {
+    constexpr int BR = 64, BC = 32;
+    const size_t smem = (BR * (D + 1) + 2 * BC * D) * sizeof(float);   // d=64: 33 KB，d=128: 66 KB
+    auto kern = flash_v1<D, BR, BC>;
+    cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem));  // 允许超过 48 KB
+    dim3 grid((sh.N + BR - 1) / BR, sh.B * sh.Hq);
+    kern<<<grid, BR, smem, s>>>(Q, K, V, O, sh.N, sh.Hq, sh.Hkv, sh.group(), sh.scale(), sh.causal);
+    return true;
+}
+
 inline bool launch_attn_flash(const float* Q, const float* K, const float* V, float* O,
                               const AttnShape& sh, cudaStream_t s) {
-    return false;
+    switch (sh.d) {   // D 要是编译期常量，所以按 d 分别实例化
+        case 32:  return launch_flash_d<32>(Q, K, V, O, sh, s);
+        case 64:  return launch_flash_d<64>(Q, K, V, O, sh, s);
+        case 128: return launch_flash_d<128>(Q, K, V, O, sh, s);
+        default:  return false;
+    }
 }
