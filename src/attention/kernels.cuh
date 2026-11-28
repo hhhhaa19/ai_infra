@@ -165,9 +165,10 @@ __global__ void flash_v1(const float* __restrict__ Q, const float* __restrict__ 
     float o[D];
     #pragma unroll
     for (int c = 0; c < D; ++c) o[c] = 0.0f;
-
-    for (int k0 = 0; k0 < N; k0 += BC) {
+    int kend = causal ? min(N, q0 + BR) : N ;
+    for (int k0 = 0; k0 < kend; k0 += BC) {
         // ① 一起搬这一块 K、V：BC·D 个数，每人 BC·D/BR 个；越界的行填 0
+        
         for (int r = 0; r < BC * D / BR; ++r) {
             int idx = t + r * BR;
             bool ok = (k0 + idx / D < N);
