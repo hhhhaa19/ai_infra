@@ -240,3 +240,206 @@ inline bool launch_attn_flash(const float* Q, const float* K, const float* V, fl
         default:  return false;
     }
 }
+
+// ───────────── 第 3 版：FA2 第 1 步，每个线程算一个小块（寄存器分块，同 gemm_reg）─────────────
+// 为什么改：ncu 显示 v1 在 d=64 时一半的等待在读 shared（一个线程一行，读进来的 k、v 只用一次），
+//          d=128 时一半在等取指令（全展开 32×128 的循环，代码约 202 KB），每个 SM 只有 4 个 warp。
+// 思路：每个 K 块其实是两个小 GEMM：
+//   S_块 = Q_块·K_块ᵀ   [BR×D]·[D×BC] → [BR×BC]
+//   O_块 += P_块·V_块   [BR×BC]·[BC×D] → [BR×D]
+// 像 gemm_reg 一样让每个线程算一个小块（外积），读进来的一个数给好几个乘加用。
+//
+// block = 128 个线程，排成 16×8：ty = tid / 8（0..15），tx = tid % 8（0..7）。
+// 线程 (ty, tx) 负责（跨步分配，同你的 interleaved gemm_reg，读 shared 不冲突）：
+//   行：      ty + 16·i       i  = 0..RM-1（RM = 4）
+//   S 的列：  tx + 8·jj       jj = 0..RN-1（RN = 4，key 编号 = k0 + 这一列）
+//   O 的列：  tx + 8·c        c  = 0..RD-1（RD = D/8：d=64 时 8，d=128 时 16）
+// 同一行的 8 个线程（同一个 ty，tx = 0..7）是 warp 里相邻的 8 条 lane → 求行最大值/行和用 shuffle xor 4、2、1。
+//
+// shared（动态）：
+//   Qs [BR][D+1]   按行存，每行多 1 个空位 → 4 个 ty 读相邻 4 行时 bank 错开
+//   Ks [BC][D+1]   同上，8 个 tx 读相邻 8 行
+//   Vs [BC][D]     读 Vs[j][tx+8c]：8 个 tx 读相邻地址，不冲突
+//   Ps [BR][BC+1]  ④ 写进来、⑤ 读出来；每行多 1 个空位
+//   大小：d=64 约 41.6 KB，d=128 约 74.4 KB
+//
+// 每个 K 块：
+//   ① 一起搬 K、V 块 → 同步
+//   ② s[RM][RN]：沿 d 做外积累加，乘 scale，越界 / causal 设 -inf
+//   ③ 每行 i：自己 RN 个里的最大值 → shuffle → m_new；alpha；s 变成 p；自己 RN 个的和 → shuffle → l；o *= alpha
+//   ④ p 写进 Ps → 同步
+//   ⑤ o[RM][RD] += P·V：沿 j 做外积累加
+//   ⑥ 同步（下一轮才能覆盖 Ks、Vs、Ps）
+// 最后写回 O = o / l。
+template <int D, int BR, int BC>
+__global__ void flash_v2(const float* __restrict__ Q, const float* __restrict__ K, const float* __restrict__ V,
+                         float* __restrict__ O, int N, int Hq, int Hkv, int group, float scale, bool causal) {
+    constexpr int NT = 128, TY = 16, TX = 8;
+    constexpr int RM = BR / TY;     // 每个线程几行 = 4
+    constexpr int RN = BC / TX;     // S 里每个线程几列 = 4
+    constexpr int RD = D / TX;      // O 里每个线程几列 = 8（d=64）/ 16（d=128）
+    extern __shared__ float smem[];
+    float* Qs = smem;               // [BR][D+1]
+    float* Ks = Qs + BR * (D + 1);  // [BC][D+1]
+    float* Vs = Ks + BC * (D + 1);  // [BC][D]
+    float* Ps = Vs + BC * D;        // [BR][BC+1]
+
+    const int tid = threadIdx.x;
+    const int ty  = tid / TX;       // 0..15
+    const int tx  = tid % TX;       // 0..7
+    const int b   = blockIdx.y / Hq;
+    const int h   = blockIdx.y % Hq;
+    const int q0  = blockIdx.x * BR;
+    const float* Qh = Q + (size_t(b) * Hq  + h)         * N * D;
+    const float* Kh = K + (size_t(b) * Hkv + h / group) * N * D;
+    const float* Vh = V + (size_t(b) * Hkv + h / group) * N * D;
+    float*       Oh = O + (size_t(b) * Hq  + h)         * N * D;
+
+    // ⓪ 搬 Q 块。BR·D 个数，每人 BR·D/NT 个：idx = tid + r·NT（r = 0 .. BR*D/NT - 1）
+    //    行 = idx / D，列 = idx % D → Qs[行*(D+1) + 列]；q0 + 行 ≥ N 时填 0
+    //    （读显存：Q 块在显存里是连续的 BR·D 个数，从 q0·D 开始；相邻线程读相邻地址，合并访问）
+    for (int r = 0; r < BR * D / NT; r++) {
+        int idx = tid + r * NT;
+        int row = idx / D;
+        int col = idx % D;
+        Qs[row * (D + 1) + col] = (q0 + row < N) ? Qh[size_t(q0) * D + idx] : 0.0f;
+    }
+
+    // 每个线程自己 RM 行的统计量和输出小块，都在寄存器里
+    float m[RM], l[RM];
+    float o[RM][RD];
+    #pragma unroll
+    for (int i = 0; i < RM; ++i) {
+        m[i] = -INFINITY;
+        l[i] = 0.0f;
+        #pragma unroll
+        for (int c = 0; c < RD; ++c) o[i][c] = 0.0f;
+    }
+
+    const int kend = causal ? min(N, q0 + BR) : N;
+    for (int k0 = 0; k0 < kend; k0 += BC) {
+        // ① 搬 K、V 块。BC·D 个数，每人 BC·D/NT 个：idx = tid + r·NT
+        //    行 = idx / D，列 = idx % D；k0 + 行 ≥ N 时填 0；Ks[行*(D+1) + 列]、Vs[行*D + 列]
+        for (int r = 0; r < BC * D / NT; ++r) {
+            int idx = tid + r * NT;
+            int row = idx / D;
+            int col = idx % D;
+            bool ok = (k0 + row < N);
+            Ks[row * (D + 1) + col] = ok ? Kh[size_t(k0) * D + idx] : 0.0f;
+            Vs[row * D + col]       = ok ? Vh[size_t(k0) * D + idx] : 0.0f;
+        }
+        __syncthreads();
+
+        // ② S 的 RM×RN 小块：沿 d 做外积累加（读 RM+RN 个，做 RM×RN 次乘加）
+        float s[RM][RN];
+        #pragma unroll
+        for (int i = 0; i < RM; ++i)
+            #pragma unroll
+            for (int jj = 0; jj < RN; ++jj) s[i][jj] = 0.0f;
+        #pragma unroll 8
+        for (int d = 0; d < D; ++d) {
+            float qv[RM], kv[RN];
+            #pragma unroll
+            for (int i = 0; i < RM; ++i) qv[i] = Qs[(ty + TY * i) * (D + 1) + d];
+            #pragma unroll
+            for (int jj = 0; jj < RN; ++jj) kv[jj] = Ks[(tx + TX * jj) * (D + 1) + d];
+            #pragma unroll
+            for (int i = 0; i < RM; ++i)
+                #pragma unroll
+                for (int jj = 0; jj < RN; ++jj) s[i][jj] += qv[i] * kv[jj];
+        }
+        //    块内编号 → 全局编号，做越界和 causal 遮挡
+        #pragma unroll
+        for (int i = 0; i < RM; ++i) {
+            int query = q0 + ty + TY * i;
+            #pragma unroll
+            for (int jj = 0; jj < RN; ++jj) {
+                int key = k0 + tx + TX * jj;
+                s[i][jj] = (key >= N || (causal && key > query)) ? -INFINITY : s[i][jj] * scale;
+            }
+        }
+
+        // ③ 对每行 i 做 online 更新（同一行的 8 个线程是相邻 8 条 lane，shuffle 之后 m、l 完全一样）
+        #pragma unroll
+        for (int i = 0; i < RM; ++i) {
+            float mx = s[i][0];
+            #pragma unroll
+            for (int jj = 1; jj < RN; ++jj) mx = fmaxf(mx, s[i][jj]);
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 4));
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 2));
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 1));
+            float m_new = fmaxf(m[i], mx);            // 第 0 块里一定有 key 0 可见，所以 m_new 是实数
+            float alpha = expf(m[i] - m_new);         // 第一块时 m = -inf → alpha = 0
+            float sum = 0.0f;
+            #pragma unroll
+            for (int jj = 0; jj < RN; ++jj) {
+                s[i][jj] = expf(s[i][jj] - m_new);    // s 就地变成 p（被遮掉的 -inf → 0）
+                sum += s[i][jj];
+            }
+            sum += __shfl_xor_sync(0xffffffff, sum, 4);
+            sum += __shfl_xor_sync(0xffffffff, sum, 2);
+            sum += __shfl_xor_sync(0xffffffff, sum, 1);
+            l[i] = l[i] * alpha + sum;
+            #pragma unroll
+            for (int c = 0; c < RD; ++c) o[i][c] *= alpha;
+            m[i] = m_new;
+        }
+
+        // ④ 自己的 RM×RN 个 p 写进 Ps（拼成整块 BR×BC）
+        #pragma unroll
+        for (int i = 0; i < RM; ++i)
+            #pragma unroll
+            for (int jj = 0; jj < RN; ++jj) Ps[(ty + TY * i) * (BC + 1) + tx + TX * jj] = s[i][jj];
+        __syncthreads();
+
+        // ⑤ O 的 RM×RD 小块 += P·V：沿 j 做外积累加（读 RM+RD 个，做 RM×RD 次乘加）
+        #pragma unroll 4
+        for (int j = 0; j < BC; ++j) {
+            float pv[RM], vv[RD];
+            #pragma unroll
+            for (int i = 0; i < RM; ++i) pv[i] = Ps[(ty + TY * i) * (BC + 1) + j];
+            #pragma unroll
+            for (int c = 0; c < RD; ++c) vv[c] = Vs[j * D + tx + TX * c];
+            #pragma unroll
+            for (int i = 0; i < RM; ++i)
+                #pragma unroll
+                for (int c = 0; c < RD; ++c) o[i][c] += pv[i] * vv[c];
+        }
+
+        // ⑥ 大家都用完 Ks、Vs、Ps，下一轮才能覆盖
+        __syncthreads();
+    }
+
+    // ⑦ 写回。行 = q0 + ty + TY*i < N 时：Oh[行*D + tx + TX*c] = o[i][c] / l[i]
+    #pragma unroll
+    for (int i = 0; i < RM; ++i) {
+        int row = q0 + ty + TY * i;
+        if (row < N) {
+            float inv = 1.0f / l[i];
+            #pragma unroll
+            for (int c = 0; c < RD; ++c) Oh[size_t(row) * D + tx + TX * c] = o[i][c] * inv;
+        }
+    }
+}
+
+template <int D>
+inline bool launch_flash2_d(const float* Q, const float* K, const float* V, float* O,
+                            const AttnShape& sh, cudaStream_t s) {
+    constexpr int BR = 64, BC = 32, NT = 128;
+    const size_t smem = (BR * (D + 1) + BC * (D + 1) + BC * D + BR * (BC + 1)) * sizeof(float);
+    auto kern = flash_v2<D, BR, BC>;
+    cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem));
+    dim3 grid((sh.N + BR - 1) / BR, sh.B * sh.Hq);
+    kern<<<grid, NT, smem, s>>>(Q, K, V, O, sh.N, sh.Hq, sh.Hkv, sh.group(), sh.scale(), sh.causal);
+    return true;
+}
+
+inline bool launch_attn_flash2(const float* Q, const float* K, const float* V, float* O,
+                               const AttnShape& sh, cudaStream_t s) {
+    switch (sh.d) {
+        case 32:  return launch_flash2_d<32>(Q, K, V, O, sh, s);
+        case 64:  return launch_flash2_d<64>(Q, K, V, O, sh, s);
+        case 128: return launch_flash2_d<128>(Q, K, V, O, sh, s);
+        default:  return false;
+    }
+}

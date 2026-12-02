@@ -32,6 +32,7 @@ struct Impl { const char* name; AttnLaunch fn; };
 static const Impl kImpls[] = {
     {"naive", launch_attn_naive},
     {"flash", launch_attn_flash},
+    {"flash2", launch_attn_flash2},
 };
 
 //                  name            B  Hq Hkv     N    d  causal
