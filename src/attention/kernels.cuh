@@ -443,3 +443,186 @@ inline bool launch_attn_flash2(const float* Q, const float* K, const float* V, f
         default:  return false;
     }
 }
+
+// ───────────── 第 4 版：FA2 第 2 步，float4 读 shared ─────────────
+// 为什么改：ncu（llm1k）显示 v2 的调度器忙了（Compute 46% → 66%），但读 shared 变成一次读 1 个数（LDS.32），
+//          LDS 指令 17.0M → 29.4M，每条 FFMA 配 0.42 条 LDS，有用指令占比 67% → 52%。
+// 改法（同 gemm_reg 的 float4 版）：让每个线程要的 4 个数在 shared 里挨着，一条 LDS.128 读 4 个。
+//   - 线程 (ty, tx) 改成负责连续的块：行 4·ty .. 4·ty+3，S 的 key 4·tx .. 4·tx+3，
+//     O 的列分 G = RD/4 组，第 g 组是 32·g + 4·tx .. +3
+//   - Q、K 转置存：QsT[d][BR+4]、KsT[d][BC+4] → 固定 d 时，自己的 4 行 / 4 个 key 挨着
+//   - P 转置存：PsT[j][BR+4] → 固定 j 时，自己的 4 行挨着
+//   - V 不变：Vs[j][D]，自己那组 4 列本来就挨着
+//   一个 warp 里：4 个 ty 读相邻的 4 个 float4，8 个 tx 读相邻的 8 个 float4，其余是广播 → 读不冲突。
+//   +4 的空位：让每行起点仍然 16 字节对齐（float4 要求），同时错开 bank。
+//   代价：转置写 QsT、KsT 时，相邻线程写的地址相隔一整行 → 写有冲突；但写的次数远少于读。
+template <int D, int BR, int BC>
+__global__ void flash_v3(const float* __restrict__ Q, const float* __restrict__ K, const float* __restrict__ V,
+                         float* __restrict__ O, int N, int Hq, int Hkv, int group, float scale, bool causal) {
+    constexpr int NT = 128, TY = 16, TX = 8;
+    constexpr int RM = BR / TY;     // 每个线程几行 = 4
+    constexpr int RN = BC / TX;     // S 里每个线程几个 key = 4
+    constexpr int RD = D / TX;      // O 里每个线程几列 = 4 / 8 / 16
+    constexpr int G  = RD / 4;      // O 的列分几组 float4
+    constexpr int QP = BR + 4;      // QsT、PsT 每行的长度
+    constexpr int KP = BC + 4;      // KsT 每行的长度
+    static_assert(RM == 4 && RN == 4 && RD % 4 == 0, "flash_v3 assumes 4x4 S tile and RD multiple of 4");
+    extern __shared__ float4 smem4[];                 // 用 float4 声明，保证 16 字节对齐
+    float* smem = reinterpret_cast<float*>(smem4);
+    float* QsT = smem;              // [D][BR+4]
+    float* KsT = QsT + D * QP;      // [D][BC+4]
+    float* Vs  = KsT + D * KP;      // [BC][D]
+    float* PsT = Vs + BC * D;       // [BC][BR+4]
+
+    const int tid = threadIdx.x;
+    const int ty  = tid / TX;       // 0..15 → 行 4ty..4ty+3
+    const int tx  = tid % TX;       // 0..7  → key 4tx..4tx+3，O 列 32g+4tx..+3
+    const int b   = blockIdx.y / Hq;
+    const int h   = blockIdx.y % Hq;
+    const int q0  = blockIdx.x * BR;
+    const float* Qh = Q + (size_t(b) * Hq  + h)         * N * D;
+    const float* Kh = K + (size_t(b) * Hkv + h / group) * N * D;
+    const float* Vh = V + (size_t(b) * Hkv + h / group) * N * D;
+    float*       Oh = O + (size_t(b) * Hq  + h)         * N * D;
+
+    // ⓪ 搬 Q 块，转置存：Q 的 (行, 列) → QsT[列][行]
+    for (int r = 0; r < BR * D / NT; ++r) {
+        int idx = tid + r * NT;
+        int row = idx / D, col = idx % D;
+        QsT[col * QP + row] = (q0 + row < N) ? Qh[size_t(q0) * D + idx] : 0.0f;
+    }
+
+    float m[RM], l[RM];
+    float o[RM][RD];                // o[i][4g+e] ↔ O 的第 4ty+i 行、第 32g+4tx+e 列
+    #pragma unroll
+    for (int i = 0; i < RM; ++i) {
+        m[i] = -INFINITY;
+        l[i] = 0.0f;
+        #pragma unroll
+        for (int c = 0; c < RD; ++c) o[i][c] = 0.0f;
+    }
+
+    const int kend = causal ? min(N, q0 + BR) : N;
+    for (int k0 = 0; k0 < kend; k0 += BC) {
+        // ① 搬 K（转置存到 KsT[列][key]）和 V（原样存到 Vs[key][列]）；越界填 0
+        for (int r = 0; r < BC * D / NT; ++r) {
+            int idx = tid + r * NT;
+            int row = idx / D, col = idx % D;
+            bool ok = (k0 + row < N);
+            KsT[col * KP + row] = ok ? Kh[size_t(k0) * D + idx] : 0.0f;
+            Vs[row * D + col]   = ok ? Vh[size_t(k0) * D + idx] : 0.0f;
+        }
+        __syncthreads();
+
+        // ② S 的 4×4：每个 d 读 1 个 float4 的 q + 1 个 float4 的 k，做 16 次乘加
+        float s[RM][RN];
+        #pragma unroll
+        for (int i = 0; i < RM; ++i)
+            #pragma unroll
+            for (int jj = 0; jj < RN; ++jj) s[i][jj] = 0.0f;
+        #pragma unroll 8
+        for (int d = 0; d < D; ++d) {
+            float4 qa = *reinterpret_cast<const float4*>(&QsT[d * QP + 4 * ty]);
+            float4 ka = *reinterpret_cast<const float4*>(&KsT[d * KP + 4 * tx]);
+            float qv[4] = {qa.x, qa.y, qa.z, qa.w};
+            float kv[4] = {ka.x, ka.y, ka.z, ka.w};
+            #pragma unroll
+            for (int i = 0; i < RM; ++i)
+                #pragma unroll
+                for (int jj = 0; jj < RN; ++jj) s[i][jj] += qv[i] * kv[jj];
+        }
+        #pragma unroll
+        for (int i = 0; i < RM; ++i) {
+            int query = q0 + 4 * ty + i;
+            #pragma unroll
+            for (int jj = 0; jj < RN; ++jj) {
+                int key = k0 + 4 * tx + jj;
+                s[i][jj] = (key >= N || (causal && key > query)) ? -INFINITY : s[i][jj] * scale;
+            }
+        }
+
+        // ③ online 更新：同一行的 8 个线程（同一个 ty）是相邻 8 条 lane，shuffle xor 4、2、1
+        #pragma unroll
+        for (int i = 0; i < RM; ++i) {
+            float mx = fmaxf(fmaxf(s[i][0], s[i][1]), fmaxf(s[i][2], s[i][3]));
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 4));
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 2));
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 1));
+            float m_new = fmaxf(m[i], mx);
+            float alpha = expf(m[i] - m_new);
+            float sum = 0.0f;
+            #pragma unroll
+            for (int jj = 0; jj < RN; ++jj) {
+                s[i][jj] = expf(s[i][jj] - m_new);
+                sum += s[i][jj];
+            }
+            sum += __shfl_xor_sync(0xffffffff, sum, 4);
+            sum += __shfl_xor_sync(0xffffffff, sum, 2);
+            sum += __shfl_xor_sync(0xffffffff, sum, 1);
+            l[i] = l[i] * alpha + sum;
+            #pragma unroll
+            for (int c = 0; c < RD; ++c) o[i][c] *= alpha;
+            m[i] = m_new;
+        }
+
+        // ④ p 转置写进 PsT[key][行]：每个 key 一次写 4 行（一个 float4）
+        #pragma unroll
+        for (int jj = 0; jj < RN; ++jj)
+            *reinterpret_cast<float4*>(&PsT[(4 * tx + jj) * QP + 4 * ty]) =
+                make_float4(s[0][jj], s[1][jj], s[2][jj], s[3][jj]);
+        __syncthreads();
+
+        // ⑤ O 的 4×RD += P·V：每个 j 读 1 个 float4 的 p + G 个 float4 的 v
+        #pragma unroll 4
+        for (int j = 0; j < BC; ++j) {
+            float4 pa = *reinterpret_cast<const float4*>(&PsT[j * QP + 4 * ty]);
+            float pv[4] = {pa.x, pa.y, pa.z, pa.w};
+            float vv[RD];
+            #pragma unroll
+            for (int g = 0; g < G; ++g) {
+                float4 va = *reinterpret_cast<const float4*>(&Vs[j * D + 32 * g + 4 * tx]);
+                vv[4 * g] = va.x; vv[4 * g + 1] = va.y; vv[4 * g + 2] = va.z; vv[4 * g + 3] = va.w;
+            }
+            #pragma unroll
+            for (int i = 0; i < RM; ++i)
+                #pragma unroll
+                for (int c = 0; c < RD; ++c) o[i][c] += pv[i] * vv[c];
+        }
+        __syncthreads();
+    }
+
+    // ⑦ 写回：每组 4 列一次写一个 float4（8 个 tx 写相邻 128 字节，合并访问）
+    #pragma unroll
+    for (int i = 0; i < RM; ++i) {
+        int row = q0 + 4 * ty + i;
+        if (row < N) {
+            float inv = 1.0f / l[i];
+            #pragma unroll
+            for (int g = 0; g < G; ++g)
+                *reinterpret_cast<float4*>(&Oh[size_t(row) * D + 32 * g + 4 * tx]) =
+                    make_float4(o[i][4 * g] * inv, o[i][4 * g + 1] * inv, o[i][4 * g + 2] * inv, o[i][4 * g + 3] * inv);
+        }
+    }
+}
+
+template <int D>
+inline bool launch_flash3_d(const float* Q, const float* K, const float* V, float* O,
+                            const AttnShape& sh, cudaStream_t s) {
+    constexpr int BR = 64, BC = 32, NT = 128;
+    const size_t smem = (D * (BR + 4) + D * (BC + 4) + BC * D + BC * (BR + 4)) * sizeof(float);  // d=64: 43.5 KB
+    auto kern = flash_v3<D, BR, BC>;
+    cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem));
+    dim3 grid((sh.N + BR - 1) / BR, sh.B * sh.Hq);
+    kern<<<grid, NT, smem, s>>>(Q, K, V, O, sh.N, sh.Hq, sh.Hkv, sh.group(), sh.scale(), sh.causal);
+    return true;
+}
+
+inline bool launch_attn_flash3(const float* Q, const float* K, const float* V, float* O,
+                               const AttnShape& sh, cudaStream_t s) {
+    switch (sh.d) {
+        case 32:  return launch_flash3_d<32>(Q, K, V, O, sh, s);
+        case 64:  return launch_flash3_d<64>(Q, K, V, O, sh, s);
+        case 128: return launch_flash3_d<128>(Q, K, V, O, sh, s);
+        default:  return false;
+    }
+}
