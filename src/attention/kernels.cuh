@@ -626,3 +626,307 @@ inline bool launch_attn_flash3(const float* Q, const float* K, const float* V, f
         default:  return false;
     }
 }
+
+// ============================================================================
+// flash_v4：在 v3 基础上，K/V 的"搬运"和"计算"重叠（double buffering）
+// ----------------------------------------------------------------------------
+// v3 每个 K tile 的流程是串行的：
+//     ① 从全局内存搬 K/V → sync → ②③④⑤ 计算 → sync → 下一个 tile 的 ①……
+// ① 期间 warp 在等全局内存（ncu 的 long_scoreboard），算力闲着。
+// 想法：算第 t 块的时候，第 t+1 块已经在路上了。
+//
+// 两种做法，各写一个 kernel，实测对比：
+//   flash_v4  (cp.async)  ：两份 KsT/Vs（buf0、buf1）。cp.async 让硬件把全局内存直接拷进 shared，
+//                           发出后线程不用等，继续算；之后用 wait_group 等它到齐。
+//                           代价：shared 多一份 K/V（d=64：43.5 → 60 KB，每 SM 3 → 2 个 block）。
+//   flash_v4r (寄存器预取)：只有一份 KsT/Vs。算第 t 块之前，先把第 t+1 块读进寄存器（发出 LDG 不等），
+//                           算完第 t 块、sync 之后再把寄存器写进 shared。
+//                           代价：每个线程多 BC*D/128 个寄存器（d=64 多 32 个），shared 不变。
+// 两个 kernel 的计算部分（②③④⑤）和 v3 完全一样，抽成 fa3_tile。
+// ============================================================================
+
+// ②③④⑤：用 shared 里的 QsT、KsT、Vs 算一个 K tile，更新 m、l、o。末尾不 sync（由调用者负责）。
+template <int D, int BR, int BC>
+__device__ __forceinline__ void fa3_tile(const float* QsT, const float* KsT, const float* Vs, float* PsT,
+                                         float (&m)[4], float (&l)[4], float (&o)[4][D / 8],
+                                         int q0, int k0, int N, float scale, bool causal, int ty, int tx) {
+    constexpr int RM = 4, RN = 4, RD = D / 8, G = RD / 4;
+    constexpr int QP = BR + 4, KP = BC + 4;
+
+    float s[RM][RN];
+    #pragma unroll
+    for (int i = 0; i < RM; ++i)
+        #pragma unroll
+        for (int jj = 0; jj < RN; ++jj) s[i][jj] = 0.0f;
+    #pragma unroll 8
+    for (int d = 0; d < D; ++d) {
+        float4 qa = *reinterpret_cast<const float4*>(&QsT[d * QP + 4 * ty]);
+        float4 ka = *reinterpret_cast<const float4*>(&KsT[d * KP + 4 * tx]);
+        float qv[4] = {qa.x, qa.y, qa.z, qa.w};
+        float kv[4] = {ka.x, ka.y, ka.z, ka.w};
+        #pragma unroll
+        for (int i = 0; i < RM; ++i)
+            #pragma unroll
+            for (int jj = 0; jj < RN; ++jj) s[i][jj] += qv[i] * kv[jj];
+    }
+    #pragma unroll
+    for (int i = 0; i < RM; ++i) {
+        int query = q0 + 4 * ty + i;
+        #pragma unroll
+        for (int jj = 0; jj < RN; ++jj) {
+            int key = k0 + 4 * tx + jj;
+            s[i][jj] = (key >= N || (causal && key > query)) ? -INFINITY : s[i][jj] * scale;
+        }
+    }
+
+    #pragma unroll
+    for (int i = 0; i < RM; ++i) {
+        float mx = fmaxf(fmaxf(s[i][0], s[i][1]), fmaxf(s[i][2], s[i][3]));
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 4));
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 2));
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 1));
+        float m_new = fmaxf(m[i], mx);
+        float alpha = expf(m[i] - m_new);
+        float sum = 0.0f;
+        #pragma unroll
+        for (int jj = 0; jj < RN; ++jj) {
+            s[i][jj] = expf(s[i][jj] - m_new);
+            sum += s[i][jj];
+        }
+        sum += __shfl_xor_sync(0xffffffff, sum, 4);
+        sum += __shfl_xor_sync(0xffffffff, sum, 2);
+        sum += __shfl_xor_sync(0xffffffff, sum, 1);
+        l[i] = l[i] * alpha + sum;
+        #pragma unroll
+        for (int c = 0; c < RD; ++c) o[i][c] *= alpha;
+        m[i] = m_new;
+    }
+
+    #pragma unroll
+    for (int jj = 0; jj < RN; ++jj)
+        *reinterpret_cast<float4*>(&PsT[(4 * tx + jj) * QP + 4 * ty]) =
+            make_float4(s[0][jj], s[1][jj], s[2][jj], s[3][jj]);
+    __syncthreads();
+
+    #pragma unroll 4
+    for (int j = 0; j < BC; ++j) {
+        float4 pa = *reinterpret_cast<const float4*>(&PsT[j * QP + 4 * ty]);
+        float pv[4] = {pa.x, pa.y, pa.z, pa.w};
+        float vv[RD];
+        #pragma unroll
+        for (int g = 0; g < G; ++g) {
+            float4 va = *reinterpret_cast<const float4*>(&Vs[j * D + 32 * g + 4 * tx]);
+            vv[4 * g] = va.x; vv[4 * g + 1] = va.y; vv[4 * g + 2] = va.z; vv[4 * g + 3] = va.w;
+        }
+        #pragma unroll
+        for (int i = 0; i < RM; ++i)
+            #pragma unroll
+            for (int c = 0; c < RD; ++c) o[i][c] += pv[i] * vv[c];
+    }
+}
+
+// ⓪ 搬 Q 并转置；初始化 m、l、o（v3 原样）
+template <int D, int BR>
+__device__ __forceinline__ void fa3_load_q_init(float* QsT, const float* Qh, int q0, int N, int tid,
+                                                float (&m)[4], float (&l)[4], float (&o)[4][D / 8]) {
+    constexpr int QP = BR + 4;
+    for (int r = 0; r < BR * D / 128; ++r) {
+        int idx = tid + r * 128;
+        int row = idx / D, col = idx % D;
+        QsT[col * QP + row] = (q0 + row < N) ? Qh[size_t(q0) * D + idx] : 0.0f;
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        m[i] = -INFINITY;
+        l[i] = 0.0f;
+        #pragma unroll
+        for (int c = 0; c < D / 8; ++c) o[i][c] = 0.0f;
+    }
+}
+
+// ⑦ 写回（v3 原样）
+template <int D>
+__device__ __forceinline__ void fa3_store_o(float* Oh, const float (&l)[4], const float (&o)[4][D / 8],
+                                            int q0, int N, int ty, int tx) {
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int row = q0 + 4 * ty + i;
+        if (row < N) {
+            float inv = 1.0f / l[i];
+            #pragma unroll
+            for (int g = 0; g < D / 32; ++g)
+                *reinterpret_cast<float4*>(&Oh[size_t(row) * D + 32 * g + 4 * tx]) =
+                    make_float4(o[i][4 * g] * inv, o[i][4 * g + 1] * inv, o[i][4 * g + 2] * inv, o[i][4 * g + 3] * inv);
+        }
+    }
+}
+
+// ---- cp.async 的三条 PTX 指令（sm_80 起才有，Orin 是 sm_87）----
+// cp.async.ca/cg.shared.global [shared 地址], [全局地址], 拷几字节, 实际读几字节
+//   "实际读几字节" 给 0 → 不读全局内存，shared 里填 0（正好用来处理越界）
+// commit_group：把之前发出的 cp.async 打成一组
+// wait_group n ：等到"还没完成的组"只剩 n 个
+__device__ __forceinline__ void cp_async4(float* dst, const float* src, bool ok) {
+    unsigned s = static_cast<unsigned>(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" :: "r"(s), "l"(src), "r"(ok ? 4 : 0));
+}
+__device__ __forceinline__ void cp_async16(float* dst, const float* src, bool ok) {
+    unsigned s = static_cast<unsigned>(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(s), "l"(src), "r"(ok ? 16 : 0));
+}
+__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+template <int n>
+__device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;\n" :: "n"(n)); }
+
+template <int D, int BR, int BC>
+__global__ void flash_v4(const float* __restrict__ Q, const float* __restrict__ K, const float* __restrict__ V,
+                         float* __restrict__ O, int N, int Hq, int Hkv, int group, float scale, bool causal) {
+    constexpr int NT = 128, TX = 8;
+    constexpr int QP = BR + 4, KP = BC + 4;
+    constexpr int KVSZ = D * KP + BC * D;          // 一份 KsT + Vs 的 float 数
+    static_assert(BR == 64 && BC == 32 && D % 32 == 0, "flash_v4 assumes 64x32 tiles");
+    extern __shared__ float4 smem4[];
+    float* smem = reinterpret_cast<float*>(smem4);
+    float* QsT = smem;                               // [D][BR+4]
+    float* PsT = QsT + D * QP;                       // [BC][BR+4]
+    float* KV  = PsT + BC * QP;                      // 两份：buf b 的 KsT = KV + b*KVSZ，Vs 紧跟其后
+
+    const int tid = threadIdx.x, ty = tid / TX, tx = tid % TX;
+    const int b = blockIdx.y / Hq, h = blockIdx.y % Hq, q0 = blockIdx.x * BR;
+    const float* Qh = Q + (size_t(b) * Hq  + h)         * N * D;
+    const float* Kh = K + (size_t(b) * Hkv + h / group) * N * D;
+    const float* Vh = V + (size_t(b) * Hkv + h / group) * N * D;
+    float*       Oh = O + (size_t(b) * Hq  + h)         * N * D;
+
+    // ① 发出"把第 k0 块 K/V 拷进 buf"的 cp.async，不等
+    auto issue_kv = [&](int buf, int k0) {
+        float* KsT = KV + buf * KVSZ;
+        float* Vs  = KsT + D * KP;
+        for (int r = 0; r < BC * D / NT; ++r) {              // K：转置，只能 4 字节一份
+            int idx = tid + r * NT;
+            int row = idx / D, col = idx % D;
+            bool ok = (k0 + row < N);
+            cp_async4(&KsT[col * KP + row], ok ? Kh + size_t(k0) * D + idx : Kh, ok);
+        }
+        for (int r = 0; r < BC * D / 4 / NT; ++r) {          // V：不转置，16 字节（float4）一份
+            int idx = (tid + r * NT) * 4;
+            int row = idx / D;
+            bool ok = (k0 + row < N);
+            cp_async16(&Vs[idx], ok ? Vh + size_t(k0) * D + idx : Vh, ok);
+        }
+        cp_async_commit();
+    };
+
+    float m[4], l[4], o[4][D / 8];
+    fa3_load_q_init<D, BR>(QsT, Qh, q0, N, tid, m, l, o);
+
+    const int kend = causal ? min(N, q0 + BR) : N;
+    issue_kv(0, 0);                                          // 预先发出第 0 块
+    int cur = 0;
+    for (int k0 = 0; k0 < kend; k0 += BC) {
+        if (k0 + BC < kend) {
+            issue_kv(cur ^ 1, k0 + BC);                      // 发出下一块到另一份 buf
+            cp_async_wait<1>();                              // 只等当前块（最多剩 1 组在路上）
+        } else {
+            cp_async_wait<0>();                              // 最后一块：全部等完
+        }
+        __syncthreads();                                     // 所有线程拷的部分都到齐（也覆盖了 ⓪ 的 Q）
+        const float* KsT = KV + cur * KVSZ;
+        fa3_tile<D, BR, BC>(QsT, KsT, KsT + D * KP, PsT, m, l, o, q0, k0, N, scale, causal, ty, tx);
+        __syncthreads();                                     // 大家都读完 buf cur，下一轮才能往它里面拷
+        cur ^= 1;
+    }
+    fa3_store_o<D>(Oh, l, o, q0, N, ty, tx);
+}
+
+template <int D, int BR, int BC>
+__global__ void flash_v4r(const float* __restrict__ Q, const float* __restrict__ K, const float* __restrict__ V,
+                          float* __restrict__ O, int N, int Hq, int Hkv, int group, float scale, bool causal) {
+    constexpr int NT = 128, TX = 8;
+    constexpr int QP = BR + 4, KP = BC + 4;
+    constexpr int NK = BC * D / NT;          // 每个线程搬几个 K 元素（d=64：16）
+    constexpr int NV = BC * D / 4 / NT;      // 每个线程搬几个 V 的 float4（d=64：4）
+    static_assert(BR == 64 && BC == 32 && D % 32 == 0, "flash_v4r assumes 64x32 tiles");
+    extern __shared__ float4 smem4[];
+    float* smem = reinterpret_cast<float*>(smem4);
+    float* QsT = smem;
+    float* KsT = QsT + D * QP;
+    float* Vs  = KsT + D * KP;
+    float* PsT = Vs + BC * D;
+
+    const int tid = threadIdx.x, ty = tid / TX, tx = tid % TX;
+    const int b = blockIdx.y / Hq, h = blockIdx.y % Hq, q0 = blockIdx.x * BR;
+    const float* Qh = Q + (size_t(b) * Hq  + h)         * N * D;
+    const float* Kh = K + (size_t(b) * Hkv + h / group) * N * D;
+    const float* Vh = V + (size_t(b) * Hkv + h / group) * N * D;
+    float*       Oh = O + (size_t(b) * Hq  + h)         * N * D;
+
+    float  kr[NK];                           // 下一块 K 暂存在寄存器
+    float4 vr[NV];                           // 下一块 V 暂存在寄存器
+    auto load_regs = [&](int k0) {           // 发出全局读（LDG），不用等：寄存器真正被用到时才会等
+        #pragma unroll
+        for (int r = 0; r < NK; ++r) {
+            int idx = tid + r * NT;
+            kr[r] = (k0 + idx / D < N) ? Kh[size_t(k0) * D + idx] : 0.0f;
+        }
+        #pragma unroll
+        for (int r = 0; r < NV; ++r) {
+            int idx = (tid + r * NT) * 4;
+            vr[r] = (k0 + idx / D < N) ? *reinterpret_cast<const float4*>(Vh + size_t(k0) * D + idx)
+                                       : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+    };
+    auto store_regs = [&]() {                // 寄存器 → shared（K 转置）
+        #pragma unroll
+        for (int r = 0; r < NK; ++r) {
+            int idx = tid + r * NT;
+            KsT[(idx % D) * KP + idx / D] = kr[r];
+        }
+        #pragma unroll
+        for (int r = 0; r < NV; ++r)
+            *reinterpret_cast<float4*>(&Vs[(tid + r * NT) * 4]) = vr[r];
+    };
+
+    float m[4], l[4], o[4][D / 8];
+    fa3_load_q_init<D, BR>(QsT, Qh, q0, N, tid, m, l, o);
+
+    const int kend = causal ? min(N, q0 + BR) : N;
+    load_regs(0);
+    store_regs();
+    __syncthreads();
+    for (int k0 = 0; k0 < kend; k0 += BC) {
+        const bool more = (k0 + BC < kend);
+        if (more) load_regs(k0 + BC);        // 下一块在路上，同时算这一块
+        fa3_tile<D, BR, BC>(QsT, KsT, Vs, PsT, m, l, o, q0, k0, N, scale, causal, ty, tx);
+        __syncthreads();                     // 大家都读完 KsT/Vs/PsT
+        if (more) {
+            store_regs();                    // 这时下一块多半已经到寄存器了
+            __syncthreads();
+        }
+    }
+    fa3_store_o<D>(Oh, l, o, q0, N, ty, tx);
+}
+
+template <int D, bool CPASYNC>
+inline bool launch_flash4_d(const float* Q, const float* K, const float* V, float* O,
+                            const AttnShape& sh, cudaStream_t s) {
+    constexpr int BR = 64, BC = 32, NT = 128;
+    const int kv = D * (BC + 4) + BC * D;
+    const size_t smem = (D * (BR + 4) + (CPASYNC ? 2 : 1) * kv + BC * (BR + 4)) * sizeof(float);  // d=64: 60 / 43.5 KB
+    auto kern = CPASYNC ? flash_v4<D, BR, BC> : flash_v4r<D, BR, BC>;
+    cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem));
+    dim3 grid((sh.N + BR - 1) / BR, sh.B * sh.Hq);
+    kern<<<grid, NT, smem, s>>>(Q, K, V, O, sh.N, sh.Hq, sh.Hkv, sh.group(), sh.scale(), sh.causal);
+    return true;
+}
+
+template <bool CPASYNC>
+inline bool launch_attn_flash4(const float* Q, const float* K, const float* V, float* O,
+                               const AttnShape& sh, cudaStream_t s) {
+    switch (sh.d) {
+        case 32:  return launch_flash4_d<32, CPASYNC>(Q, K, V, O, sh, s);
+        case 64:  return launch_flash4_d<64, CPASYNC>(Q, K, V, O, sh, s);
+        case 128: return launch_flash4_d<128, CPASYNC>(Q, K, V, O, sh, s);
+        default:  return false;
+    }
+}
