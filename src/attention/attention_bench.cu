@@ -33,6 +33,7 @@ static const Impl kImpls[] = {
     {"naive", launch_attn_naive},
     {"flash", launch_attn_flash},
     {"flash2", launch_attn_flash2},
+    {"flash3", launch_attn_flash3},
 };
 
 //                  name            B  Hq Hkv     N    d  causal
