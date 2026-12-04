@@ -49,6 +49,16 @@ if (i &lt; n) { ... }
 
 例：每个 block 256 线程，blockIdx=1，threadIdx=2 → i = 258</code></pre>
         <p>数据量通常不是线程数的整数倍，最后一个 block 的部分线程会超出范围，所以用 <code>if (i &lt; n)</code> 保护。写 <code>threadIdx.x &lt; blockDim.x</code> 没用，因为它永远成立。</p>
+        <p><strong>三层各是谁的基本单位</strong>：不同的事情单位不一样，分清楚以后就不会混。</p>
+        <div class="tablewrap"><table>
+          <thead><tr><th>层级</th><th>是什么的单位</th><th>例子</th></tr></thead>
+          <tbody>
+            <tr><td>线程</td><td>写代码</td><td>kernel 按"一个线程做什么"来写；寄存器是每个线程私有的</td></tr>
+            <tr><td>warp（32 个线程）</td><td>调度和执行</td><td>调度器一次给一个 warp 发一条指令，32 个 lane 一起执行（SIMT）；分支发散、bank conflict、ncu 里的一次 request 和各种 stall 都按 warp 算</td></tr>
+            <tr><td>block</td><td>分配资源</td><td>寄存器和 shared memory 按 block 分给 SM，occupancy 按"能放几个 block"算；<code>__syncthreads()</code> 和 shared memory 的范围也是 block</td></tr>
+          </tbody>
+        </table></div>
+        <p>例子：Orin 每个 SM 有 4 个调度器，每个最多管 12 个 warp，每周期最多发一条指令。occupancy 16.7%（每 SM 8 个 warp）时每个调度器只有 2 个 warp 可挑，两个都在等，这一拍就空过去。ncu 的 <code>long_scoreboard = 1.81</code> 是"平均每发一条指令，一个 warp 要在这个状态停 1.81 个周期"。分支发散也是因为执行单位是 warp：一部分线程走 if、另一部分走 else，只能两条路各走一遍，不走的线程被屏蔽。一句话：<strong>写代码想线程，看性能想 warp，算资源和 occupancy 想 block</strong>。</p>
         </section>
         <section class="sub"><h4 class="subt">线程同步</h4>
         <p>有时一个线程要读另一个线程写的结果，这就需要同步。<code>__syncthreads()</code> 是 block 内的屏障：所有线程都到达后才一起往下走。所以它不能放在只有部分线程进入的 <code>if</code> 里，否则进入的线程会等不到其他线程。</p>

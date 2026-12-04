@@ -1,8 +1,35 @@
 <article class="mod" id="m16" hidden>
       <div class="eyebrow">模块 16</div>
-      <h2>FlashAttention：从 roofline 到 FA2 的分工</h2>
-      <p class="why"><strong>主线</strong>：标准 attention 慢，不是因为算得多，而是因为把 N×N 的中间矩阵反复写进、读出显存。FlashAttention 用分块 + online softmax 把 matmul、softmax、matmul 融合进一个 kernel，N×N 矩阵从不落到 HBM；FA2 数学不变，靠改分工让 GPU 少闲着。这一模块目前全部是讲解，<strong>还没有手写或实测</strong>。</p>
+      <h2>FlashAttention：从 roofline 到手写 FA2（FP32）</h2>
+      <p class="why"><strong>主线</strong>：标准 attention 慢，不是因为算得多，而是因为把 N×N 的中间矩阵反复写进、读出显存。FlashAttention 用分块 + online softmax 把 matmul、softmax、matmul 融合进一个 kernel，N×N 矩阵从不落到 HBM；FA2 数学不变，靠改分工让 GPU 少闲着。第 2 章是手写的朴素版（三个 kernel 依次跑）和它在 Orin 上的实测，作为对照基线；第 3 章是手写的 FlashAttention v1（一个线程一行）、causal 整块跳过和 ncu 分析；第 4 章是照着 ncu 结论设计的 FA2 分工（寄存器分块）；第 5 章是 float4 读 shared 和 K/V 双缓冲，以及 FP32 为什么停在峰值的 44%。全部版本的数字见第 1 章的结果总览。</p>
       <div class="blk ch" id="m16-ch1"><h3><span class="chn">1</span>基础</h3>
+        <section class="sub" id="m16-sum"><h4 class="subt">结果总览</h4>
+        <p>Orin，锁频 1300 MHz，FP32，单位 ms；全部形状通过正确性检查。下表是同一次重跑的数字，和后面各节单独测的数字差几个百分点。</p>
+        <div class="tablewrap"><table>
+          <thead><tr><th>形状</th><th class="num">朴素版</th><th class="num">v1</th><th class="num">v2</th><th class="num">v3</th><th class="num">v4 cp.async</th><th class="num">v4r</th></tr></thead>
+          <tbody>
+            <tr><td>smolvla_prefix（N = 241，d = 64，GQA 15/5）</td><td class="num">1.067</td><td class="num">0.203</td><td class="num">0.161</td><td class="num">0.170</td><td class="num">0.131</td><td class="num win">0.131</td></tr>
+            <tr><td>llm1k（N = 1024，d = 64）</td><td class="num">7.25</td><td class="num">2.68</td><td class="num">2.44</td><td class="num">2.26</td><td class="num">1.97</td><td class="num win">1.84</td></tr>
+            <tr><td>llm2k_causal（N = 2048，d = 64）</td><td class="num">23.7</td><td class="num">5.80</td><td class="num">4.84</td><td class="num">4.28</td><td class="num">4.21</td><td class="num win">3.95</td></tr>
+            <tr><td>llm4k_d128（N = 4096，d = 128）</td><td class="num">74.2</td><td class="num">84.2</td><td class="num">38.1</td><td class="num">36.8</td><td class="num">46.4</td><td class="num win">31.8</td></tr>
+          </tbody>
+        </table></div>
+        <div class="tablewrap"><table>
+          <thead><tr><th>版本</th><th>改了什么</th><th>解决了什么</th></tr></thead>
+          <tbody>
+            <tr><td>朴素版</td><td>QKᵀ → softmax → P·V 三个 kernel，逐头 launch</td><td>基线：N×N 的 S、P 写进显存再读回</td></tr>
+            <tr><td>v1</td><td>一个 block 管 64 行 Q，一个线程一行；逐块读 K/V，online softmax；causal 整块跳过</td><td>S 不落显存，一次 launch 所有头；llm2k_causal 10.37 → 5.80</td></tr>
+            <tr><td>v2</td><td>128 个线程，每个算 S 的 4×4、O 的 4×(D/8)；shuffle 求行 max / 行和；P 经 shared 交换</td><td>等 shared 的停顿 2.13 → 0.43；寄存器不再溢出，d = 128 快 2.2 倍</td></tr>
+            <tr><td>v3</td><td>Q、K、P 在 shared 里转置存，线程拿连续 4 行 / 4 个 key，一次读一个 float4</td><td>读 shared 的指令变成约 1/4</td></tr>
+            <tr><td>v4</td><td>cp.async 把下一块 K/V 拷进第二份 shared</td><td>搬运和计算重叠；但 shared 变大，d = 128 每 SM 只剩 1 个 block</td></tr>
+            <tr><td>v4r</td><td>下一块先读进寄存器，算完当前块再写进 shared</td><td>重叠且不增加 shared，所有形状最快；llm1k 2.34 TFLOPS，FP32 峰值的 44%</td></tr>
+          </tbody>
+        </table></div>
+        <ul class="plain">
+          <li><strong>峰值</strong>：Orin FP32 约 5.3 TFLOPS（16 SM × 128 核 × 2 × 1.3 GHz）。llm1k 的计算量 4·N²·d·头数 = 4 × 1024² × 64 × 16 ≈ 4.3 GFLOP，1.84 ms → 2.34 TFLOPS。</li>
+          <li><strong>为什么停在这里</strong>：v2 的 ncu 里 FFMA 只占已发指令的一半左右，剩下是 softmax 的 exp、shuffle、mask 和同步。FP32 上这些指令省不掉，再要大幅提升得换 Tensor Core（mma，FP16），见本模块 <a href="#m16-end">收尾</a>。</li>
+        </ul>
+        </section>
         <section class="sub" id="m16-s1"><h4 class="subt">带宽受限还是算力受限</h4>
         <p><strong>FLOP 和 FLOPS</strong>：FLOP 是运算次数（计算量，和硬件无关），FLOPS 是每秒能做多少次（硬件速度）。一次乘加 <code>a·b + c</code> 是一条指令，但按 2 FLOP 计，所以矩阵乘是 2MNK。峰值是按周期算出来的：</p>
 <pre><code>峰值 FLOPS = SM 数 × 每 SM 每周期 FLOP × 频率
@@ -26,7 +53,718 @@ Orin FP32：2048 个 CUDA Core × 2 × 1.3 GHz ≈ 5.3 TFLOPS（手写 GEMM 2895
         </section>
       </div>
 
-      <div class="blk ch" id="m16-ch2"><h3><span class="chn">2</span>FlashAttention 演进</h3>
+      <div class="blk ch" id="m16-ch-naive"><h3><span class="chn">2</span>手写朴素版</h3>
+        <section class="sub" id="m16-n1"><h4 class="subt">三步计算与手算</h4>
+        <p><strong>解决什么问题</strong>：一句话里有 N 个 token，每个 token 是长度为 d 的向量（d 就是 head_dim）。每个 token 要从其他 token 那里取信息，取多少由内容决定，不像卷积那样用固定的窗口和权重。所以每个 token 准备三个向量：Q（我想找什么）、K（我有什么）、V（被选中时交出去的内容）。</p>
+<pre><code>S = Q·Kᵀ / √d      [N×d]·[d×N] = [N×N]   S[i][j]：token i 对 token j 的匹配分
+P = softmax(S)     按行做，每行加起来等于 1
+O = P·V            [N×N]·[N×d] = [N×d]   O 的第 i 行：V 各行按 P 第 i 行加权求和
+计算量：QKᵀ 2N²d + PV 2N²d = 4N²d FLOP</code></pre>
+        <p><strong>为什么除以 √d</strong>：点积是 d 项相加，d 越大数值越大，softmax 会被压成近似 one-hot，信息和梯度都会丢。除以 √d 把数值拉回正常范围。</p>
+        <p><strong>手算一行</strong>（N = d = 4，√d = 2）：q0 = [1 0 1 0]，k0..k3 = [1 0 1 0]、[0 1 0 1]、[2 0 0 0]、[0 0 2 0]，v0..v3 = [2 0 0 0]、[0 2 0 0]、[0 0 2 0]、[2 2 2 2]。</p>
+<pre><code>S[0] = [2, 0, 2, 2] / 2 = [1, 0, 1, 1]
+P[0] = softmax([1, 0, 1, 1]) = [0.297, 0.109, 0.297, 0.297]
+O[0] = 0.297·v0 + 0.109·v1 + 0.297·v2 + 0.297·v3 = [1.188, 0.812, 1.188, 0.594]</code></pre>
+        <p>易错：点乘是逐位相乘<strong>再全部加起来</strong>，结果是一个数，不是一个向量。q0·k0 = 1 + 0 + 1 + 0 = 2，除以 2 得 S[0][0] = 1。</p>
+        <p><strong>同一个矩阵乘的三种看法</strong>，正好对应三种 kernel 写法：</p>
+        <div class="tablewrap"><table>
+          <thead><tr><th>看法</th><th>一次得到什么</th><th>对应</th></tr></thead>
+          <tbody>
+            <tr><td>点乘</td><td>一个格子</td><td>naive / tiled GEMM，一个线程算一个格子</td></tr>
+            <tr><td>行的线性组合</td><td>一整行</td><td>手算 O[0]：一个权重（标量）乘 V 的一整行，4 项相加</td></tr>
+            <tr><td>外积累加</td><td>整个矩阵的一层</td><td>寄存器 GEMM 的 kk 循环：<code>acc[ti][tj] += a[ti] * b[tj]</code></td></tr>
+          </tbody>
+        </table></div>
+        <p><strong>为什么后面需要 FlashAttention</strong>：N = 4096、d = 64、一个头时，Q、K、V、O 各 4096×64×4 B = 1 MB，S 和 P 各 4096²×4 B = 64 MB。朴素做法把 S 写回显存、softmax 读一遍再写出 P、PV 再读一遍 P，中间结果的流量是输入的几十倍。</p>
+        </section>
+        <section class="sub" id="m16-n2"><h4 class="subt">QKᵀ 不转置：gemm_nt</h4>
+        <p><strong>问题</strong>：矩阵乘 C[i][j] 是 A 的第 i 行点乘 B 的第 j 列；而 S[i][j] = q<sub>i</sub>·k<sub>j</sub> 要的是 K 的第 j <strong>行</strong>。数学上把 K 转置成 Kᵀ，k<sub>j</sub> 就竖起来成了一列。在 GPU 上不需要真的存一份 Kᵀ：B[k][j] 就是 K[j][k]，读的时候换个下标就行。</p>
+        <p><strong>做法</strong>：把 <code>gemm_tiled</code>（一个线程算一个格子、shared memory 分块、TILE = 16）复制一份，只改三处：搬 B 的那一行、写回时乘 scale、causal 时 j &gt; i 写 <code>-INFINITY</code>（softmax 里 exp(−∞) = 0，权重自然为 0）。参数对应：A = Q（N×d），Bt = K（N×d，没转置），C = S（N×N），kernel 参数里的 K 是长度 d，不是 K 矩阵。</p>
+<pre><code>Bs[lanei][lanej] = Bt[(blockIdx.x*TILE + lanei) * K + (k*TILE + lanej)]   // 搬：按 lanei 放
+sum += As[lanei][m] * Bs[lanej][m]                                          // 用：按 lanej 取
+if (row &lt; M &amp;&amp; col &lt; N) C[row*N + col] = (causal &amp;&amp; col &gt; row) ? -INFINITY : sum * scale;</code></pre>
+        <p><strong>为什么 Bs 的行号用 blockIdx.x</strong>：S 的列方向 j 由 blockIdx.x 决定；S 的第 j 列要用 k<sub>j</sub>，而 k<sub>j</sub> 在 Bt 里是横着的一行，所以要在 Bt 里沿竖直方向找第 j 行。lanei（threadIdx.y）只表示"这个线程搬 16 行里的哪一行"；用 y 方向的线程号搬 x 方向的数据是故意的，这样 warp 里相邻的 lanej 读 Bt 同一行相邻的数，读取是合并的。</p>
+        <p><strong>为什么搬和用的下标不一样</strong>：每个线程只负责搬一个位置，但算的时候要的是别的线程搬进来的数。所以中间必须有 <code>__syncthreads()</code>；算完还要再同步一次，才能覆盖成下一块。</p>
+        <p>易错（写第一版时踩过）：</p>
+        <ul class="plain">
+          <li><strong>不能提前 return</strong>：<code>if (i &gt;= M || j &gt;= N) return;</code> 会让越界线程不搬数据。N = 241 时最后一个 block 里 i = 241..255 的线程负责搬 As 的第 1..15 行，它们走了，这些位置就是垃圾值；剩下的线程还在等 <code>__syncthreads()</code>，行为未定义。越界在搬数据时填 0、写回时判断就够了。</li>
+          <li>写回地址是 <code>i*N + j</code>，不是 <code>i*K + j</code>：C 是 M×N，K 在这里是 d。</li>
+          <li>算的时候读 <code>Bs[lanej][m]</code>，不是 <code>Bs[lanei][m]</code>：后者拿到的是 k<sub>i</sub>，算成了 q<sub>i</sub>·k<sub>i</sub>。</li>
+        </ul>
+        <p><strong>bank conflict</strong>：读 <code>Bs[lanej][m]</code> 时，一个 warp 里 lanej = 0..15 的地址是 <code>lanej·16 + m</code>。偶数 lanej 落在 bank m，奇数落在 bank m+16，每个 bank 有 8 个不同地址，是 <strong>8 路冲突</strong>。改成 <code>Bs[16][17]</code> 后间隔 17，16 个 lanej 落在 16 个不同的 bank，冲突消失。这和转置用的是同一个办法。</p>
+        </section>
+        <section class="sub" id="m16-n3"><h4 class="subt">多头循环与 GQA</h4>
+        <p>Q 的形状是 <code>[B][Hq][N][d]</code>，可以看成 B·Hq 个独立的 N×d 小矩阵，每个 (b, h) 是一道独立的 attention。朴素版的三个 kernel 一次只算一个头，所以在 CPU 端写两层循环，每个头依次发 gemm_nt → softmax（原地把 S 变成 P）→ <code>launch_reg</code>（O = P·V，M = N、N = d、K = N）。S 只分配一块，各头轮流用。</p>
+<pre><code>Qh = Q + (b*Hq  + h ) * N * d
+Kh = K + (b*Hkv + kv) * N * d      // kv = h / group，group = Hq / Hkv
+Oh = O + (b*Hq  + h ) * N * d      // 偏移用 size_t 算
+softmax：N ≤ 1024 用 warp 版，更大用 online 版</code></pre>
+        <p><strong>GQA 为什么 K/V 头比 Q 头少</strong>：生成阶段之前所有 token 的 K、V 都存在 KV cache 里，每生成一个 token 都要整个读一遍；Q 只属于当前 token，用完就丢。所以显存和读取量只由 K/V 的头数决定。SmolVLA 是 15 个 Q 头、5 个 K/V 头，每 3 个 Q 头共用一组 K、V（Q 头 0～2 → K/V 头 0），KV cache 是 MHA 的 1/3，输出仍是 15 个头。MQA 只留 1 组 K/V，省得最多但质量会掉，GQA 是折中。</p>
+        <p>写 kernel 时这也是一个优化点：同组的 3 个 Q 头读的是同一份 K/V，FlashAttention 可以让它们共享从显存读进来的 K/V。</p>
+        </section>
+        <section class="sub" id="m16-n4"><h4 class="subt">bench 与正确性检查</h4>
+        <p>数据是 [−1, 1] 的随机数。速度只取决于形状，不取决于数值，所以随机数测出来的时间就是真实模型里同形状那一层 attention 的时间；对错由 CPU 上 double 算的参考答案保证。</p>
+        <div class="tablewrap"><table>
+          <thead><tr><th>形状</th><th>场景</th><th class="num">B</th><th class="num">Hq / Hkv</th><th class="num">N</th><th class="num">d</th><th>causal</th></tr></thead>
+          <tbody>
+            <tr><td>smolvla_prefix</td><td>SmolVLA 前缀：3 张图 + 文字 + 状态</td><td class="num">1</td><td class="num">15 / 5</td><td class="num">241</td><td class="num">64</td><td>否</td></tr>
+            <tr><td>llm1k</td><td>1024 token 的 prefill</td><td class="num">1</td><td class="num">16 / 16</td><td class="num">1024</td><td class="num">64</td><td>否</td></tr>
+            <tr><td>llm2k_causal</td><td>生成式 LLM，只能看自己和前面</td><td class="num">1</td><td class="num">16 / 16</td><td class="num">2048</td><td class="num">64</td><td>是</td></tr>
+            <tr><td>llm4k_d128</td><td>长序列、宽头（Llama 类常见 d = 128）</td><td class="num">1</td><td class="num">8 / 8</td><td class="num">4096</td><td class="num">128</td><td>否</td></tr>
+          </tbody>
+        </table></div>
+        <p>另有 5 组只查对错的小形状（tiny 就是上面的 4×4 手算、odd、gqa_odd、causal_odd、d128_odd），N 故意不是 16 或 32 的倍数，专门查越界处理。</p>
+        <ul class="plain">
+          <li><strong>查漏写</strong>：O 先填 NaN，跑完整块扫一遍。</li>
+          <li><strong>查数值</strong>：每个头抽约 64 行和 CPU double 结果比；全部行都算的话 CPU 要几十秒。</li>
+          <li><strong>查 softmax 有没有减最大值</strong>：每 4 个 Q 头里有 1 个整体乘 100，不减最大值会溢出。</li>
+        </ul>
+        </section>
+        <section class="sub" id="m16-n5"><h4 class="subt">实测：时间花在哪</h4>
+        <p>Orin，GPU 1300 MHz，9 组形状全部 PASS。TFLOPS 按 4N²d·B·Hq 算，causal 按一半算（例：llm1k 是 4·1024²·64·16 ≈ 4.29 GFLOP ÷ 7.25 ms ≈ 0.59 TFLOPS）。</p>
+        <div class="tablewrap"><table>
+          <thead><tr><th>形状</th><th class="num">时间</th><th class="num">TFLOPS</th><th class="num">S/P 显存流量</th><th class="num">Q/K/V/O</th></tr></thead>
+          <tbody>
+            <tr><td>smolvla_prefix</td><td class="num">1.063 ms</td><td class="num">0.21</td><td class="num">13.9 MB</td><td class="num">2.5 MB</td></tr>
+            <tr><td>llm1k</td><td class="num">7.251 ms</td><td class="num">0.59</td><td class="num">268 MB</td><td class="num">16.8 MB</td></tr>
+            <tr><td>llm2k_causal</td><td class="num">23.741 ms</td><td class="num">0.36</td><td class="num">1074 MB</td><td class="num">33.6 MB</td></tr>
+            <tr><td>llm4k_d128</td><td class="num">74.279 ms</td><td class="num">0.93</td><td class="num">2147 MB</td><td class="num">67.1 MB</td></tr>
+          </tbody>
+        </table></div>
+        <p>S/P 的流量是 Q/K/V/O 的 5～32 倍。用 nsys 按 kernel 统计时间占比：</p>
+        <div class="tablewrap"><table>
+          <thead><tr><th>形状</th><th class="num">gemm_nt（QKᵀ）</th><th class="num">gemm_reg（P·V）</th><th class="num">softmax</th></tr></thead>
+          <tbody>
+            <tr><td>llm1k</td><td class="num">50%</td><td class="num">41%</td><td class="num">8%</td></tr>
+            <tr><td>llm4k_d128</td><td class="num">74%</td><td class="num">16%</td><td class="num">10%</td></tr>
+          </tbody>
+        </table></div>
+        <p><strong>大头是 QKᵀ，不是 softmax</strong>，和原先的预期不一样。原因有三条：</p>
+        <ol class="plain">
+          <li><strong>gemm_nt 本身慢</strong>：它是 tiled 版，一个线程算一个格子，只有约 0.6 TFLOPS；gemm_reg 在 llm4k 上能到 2.86 TFLOPS。这是为了先写对而故意用的简单版本。</li>
+          <li><strong>llm1k 的 P·V 只用了约 1/4 的 GPU</strong>：输出是 1024×64，reg 版每个 block 负责 128×128，列方向 ⌈64/128⌉ = 1、行方向 1024/128 = 8，整个 grid 只有 8 个 block。一个 block 只能在一个 SM 上跑，Orin 有 16 个 SM，一半闲着；每个 block 还有一半列越界，FFMA 在算 0。实测这个 kernel 每次 187 µs，约 0.72 TFLOPS。这和卷积里 K = 64 &lt; BM = 128 是同一类问题。</li>
+          <li><strong>smolvla 慢在 launch</strong>：15 个头 × 3 = 45 次很小的 launch，每次平均约 23 µs，GPU 吃不满。</li>
+        </ol>
+        <p><strong>规律</strong>：块越大单个 block 越高效，但块的数量必须够多才能喂饱所有 SM。P·V 的问题可以换 64×64 的块（16 个 block），或者所有头一次 launch（grid.z = 头数，128 个 block）；后者就是 FlashAttention 的做法，所以朴素版不再单独调。</p>
+        <p><strong>对 FlashAttention 的意义</strong>：单看 softmax 那一步，S 的读写只占 8～10%；但 S 的写出和读入也算在前两个 kernel 里。FlashAttention 的收益分三部分：S 不写回显存；三个 kernel 合成一个、所有头一次 launch；块内的 QKᵀ 用寄存器分块算。做完以后直接和上表对比。</p>
+        <p>易错（bench 跑出来的 bug）：llm2k_causal 报 NaN。N = 2048 &gt; 1024 走 online softmax；causal 时第 0 行只有第 1 个数有效，其余都是 −∞。线程开始时 m = −∞，读到的 cur 也是 −∞，<code>expf(m − m_new)</code> 算的是 exp(−∞ − (−∞)) = exp(NaN)。原注释假设"cur 是实数"，causal 下不成立。修法：逐个读数的循环里加 <code>if (m_new == -INFINITY) continue;</code>，和合并阶段已有的判断同理。causal_odd（N = 100）走 warp 版，没有这个问题，所以之前能通过。</p>
+        </section>
+      </div>
+
+      <div class="blk ch" id="m16-ch-fa1"><h3><span class="chn">3</span>手写 FlashAttention v1</h3>
+        <section class="sub" id="m16-f1"><h4 class="subt">分工：grid、block、线程</h4>
+        <p><strong>要解决的问题</strong>：朴素版把整个 S（N×N）写进显存再读回来，而且每个头 3 个 kernel、逐头 launch（smolvla 15 个头就是 45 次）。v1 要做到：一次 launch 算完所有头；S 只在寄存器里存当前一小块，不写显存；结果和朴素版一致。</p>
+        <p><strong>分工</strong>：grid = (⌈N/BR⌉, B·Hq)，block = BR = 64 个线程，<strong>一个线程负责 Q 的一行</strong>；K、V 每次搬 BC = 32 个 key 一块。<code>blockIdx.y</code> 对应一个 (b, h)，也就是一个 Q 头；这个 Q 头读的 K/V 头是 <code>kv = h / group</code>。<code>blockIdx.x</code> 把 N 行 Q 每 64 行分一块，线程 t 负责第 <code>qi = q0 + t</code> 行，<code>q0 = blockIdx.x · BR</code>。</p>
+        <p><strong>例子</strong>：smolvla_prefix（N = 241，Hq = 15，Hkv = 5，group = 3）的 grid = (⌈241/64⌉ = 4, 15)，共 60 个 block，一次 launch 算完。Q 头 0、1、2 读 K/V 头 0，Q 头 3、4、5 读 K/V 头 1，依此类推。头是 q_proj / k_proj 的输出按每 d 个数切出来的：SmolVLA 的 q_proj 输出 960 = 15 × 64，k_proj 输出 320 = 5 × 64，K/V 头少是为了让 KV cache 小 3 倍。</p>
+        <div class="tablewrap"><table>
+          <thead><tr><th>形状</th><th class="num">Hq</th><th class="num">Hkv</th><th class="num">group</th><th class="num">d</th><th>说明</th></tr></thead>
+          <tbody>
+            <tr><td>smolvla_prefix</td><td class="num">15</td><td class="num">5</td><td class="num">3</td><td class="num">64</td><td>SmolVLA 的 VLM 层，N = 241，不带 causal（图像和文字互相可见）</td></tr>
+            <tr><td>llm1k</td><td class="num">16</td><td class="num">16</td><td class="num">1</td><td class="num">64</td><td>普通多头，N = 1024</td></tr>
+            <tr><td>llm2k_causal</td><td class="num">16</td><td class="num">16</td><td class="num">1</td><td class="num">64</td><td>N = 2048，带 causal</td></tr>
+            <tr><td>llm4k_d128</td><td class="num">8</td><td class="num">8</td><td class="num">1</td><td class="num">128</td><td>N = 4096，d 大一倍</td></tr>
+          </tbody>
+        </table></div>
+        <p><strong>shared 里放什么</strong>：Qs（这个 block 的 64 行 Q，整个循环里不变）、Ks 和 Vs（当前这块 32 个 key）。三块都按行连续存：<code>Qs[t*D + d]</code>、<code>Ks[j*D + d]</code>、<code>Vs[j*D + c]</code>。d = 128 时一共 (64·129 + 2·32·128)·4 B ≈ 64 KB，超过默认的 48 KB，所以用动态 shared memory，并在 launch 前调 <code>cudaFuncSetAttribute(..., cudaFuncAttributeMaxDynamicSharedMemorySize, smem)</code>。</p>
+        <p><strong>怎么搬</strong>：一块 K 在显存里是连续的 BC·D 个数（同一个头、相邻的 key 首尾相接），所以 64 个线程一起按下标搬：线程 t 搬第 t、t+BR、t+2·BR … 个，直到 BC·D 为止，相邻线程读相邻地址，读是合并的。搬的时候原样放：左右下标相同，<code>Ks[idx] = Kh[k0*D + idx]</code>，idx = t + r·BR，r &lt; BC·D/BR；越界（第 k0 + idx/D 个 key ≥ N）填 0。Q 也一样，只搬一次。</p>
+        <p><strong>S 存不存</strong>：完整的 S 不存。每一轮每个线程只在寄存器里放 <code>s[BC]</code>，即自己这一行对当前 32 个 key 的分数；这一轮用完就被下一块覆盖。跨轮保留的只有 m（目前最大值）、l（目前指数和）和 o[D]（还没除以 l 的加权和）。</p>
+        </section>
+        <section class="sub" id="m16-f2"><h4 class="subt">一个 block 的五步</h4>
+        <p>先看伪代码（一个 block 负责 Q 的第 q0 … q0+BR−1 行，线程 t 负责第 qi 行）：</p>
+<pre><code>⓪ 搬 Q 块进 Qs；m = −∞，l = 0，o[0..D) = 0
+for k0 = 0; k0 &lt; N; k0 += BC:
+    ① 搬第 k0 … k0+BC−1 个 key 的 K、V 进 Ks、Vs
+       __syncthreads()                    ← 写完再读
+    ② 对每个 j：s[j] = Qs[t]·Ks[j] × scale
+               越界（k0+j ≥ N）或 causal 且 k0+j &gt; qi：s[j] = −∞
+               m_new = max(m_new, s[j])
+    ③ α = exp(m − m_new)；l = l·α
+       s[j] = exp(s[j] − m_new)；l += s[j]     （s 就地变成 p）
+       o[c] = o[c]·α + Σ_j s[j]·Vs[j][c]
+       m = m_new
+    ④ __syncthreads()                    ← 读完再写（下一轮要覆盖 Ks、Vs）
+⑤ if qi &lt; N：O[qi][c] = o[c] / l</code></pre>
+        <p><strong>② 和 ③ 怎么接上</strong>：② 求出这一块的 32 个分数，顺便求出新的最大值 m_new；③ 先用 α = e^(m − m_new) 把旧的 l 和 o 缩到新的基准上，再把这一块的贡献加进去。l 和 o 每次乘同一个 α，所以 m 中途变大也不影响两者的比值，最后在 ⑤ 除一次就是 softmax 加权的结果。</p>
+<pre><code>d = 1，每块 1 个 key：s = [1, 3]，v = [10, 20]
+第 1 块：m = 1，l = e⁰ = 1，o = 10
+第 2 块：m = 3，α = e⁻² = 0.135，l = 1×0.135 + 1 = 1.135，o = 10×0.135 + 20 = 21.35
+⑤：    O = 21.35 / 1.135 = 18.81
+验算：  softmax([1, 3]) = [0.119, 0.881]，0.119×10 + 0.881×20 = 18.81 ✓</code></pre>
+        <p><strong>为什么每轮两次同步</strong>：和 gemm_nt 同一个道理。第一次保证"所有人搬完才开始读"；④ 保证"所有人算完才覆盖"。去掉 ④ 的话，线程 0 算完就进入下一轮 ①，把 Ks、Vs 换成下一块 key，而线程 5 可能还在 ③ 里读 <code>Vs[j*D+c]</code>，读到一半旧一半新。这种错不一定每次出现，取决于线程快慢，很难查。只要 shared 在循环里反复使用，就要这两次同步。</p>
+        <p><strong>⑤ 的三个细节</strong>：</p>
+        <ol class="plain">
+          <li><code>if (qi &lt; N)</code> 只挡写回，不能提前 return。N = 241 时第 3 个 block 负责第 192–255 行，其中 241–255 行不存在；这些线程还要帮忙搬 K/V，也要走到每一个 <code>__syncthreads()</code>，否则其他线程会一直等。</li>
+          <li><code>inv = 1/l</code> 只算一次：1 次除法加 D 次乘法，比 D 次除法便宜。</li>
+          <li>l 不会是 0：第一块里一定有第 0 个 key，causal 时也不会被遮掉（0 ≤ qi），所以第一块之后 m 就是有限值；后面整块被遮掉时只是加 0，不会出现 −∞ − (−∞) = NaN。</li>
+        </ol>
+        <p><strong>causal 只有一行</strong>：② 里 <code>s[j] = (kj &gt;= N || (causal &amp;&amp; kj &gt; qi)) ? -INFINITY : dot * scale;</code>。被遮掉的 key 分数是 −∞，③ 里 exp 之后是 0，对 l 和 o 都没有贡献，相当于这个 key 不存在。朴素版是在 gemm_nt 写 S 时把 j &gt; i 的位置写成 −∞，后面的 softmax 和 P·V 不需要知道有 causal。</p>
+        <p>易错（写这个 kernel 时出现过的错误）：</p>
+        <ul class="plain">
+          <li>把指针当下标用（<code>K[Kh + …]</code>）；K 块的起点写成 <code>k0*BC*D</code>，应该是 <code>k0*D</code>（k0 已经是 key 的编号）。</li>
+          <li>搬 K/V 的循环只跑 BC 次，只有 D = 64 时恰好对；正确的次数是 BC·D/BR。还有把 <code>BC*D/BR</code> 写进 for 的第三项，循环变量不增加，死循环。</li>
+          <li>Vs 从 Kh 读；Qs 的来源下标少了 <code>+t</code>；<code>Ks[d*D + bc]</code> 把行列写反。</li>
+          <li>② 里 <code>s[j]</code> 没清零就 +=、没乘 scale；最大值取在逐项乘积上，应该取在整个点积上。先用局部变量 <code>dot</code> 累加，再按条件写 <code>dot*scale</code> 或 −∞。</li>
+          <li>o 的下标用了 key 的编号 j，o 是按维度 c 编号的。</li>
+          <li>Q、K 直接从全局内存读，没有用搬好的 Qs、Ks。</li>
+        </ul>
+        </section>
+        <section class="sub" id="m16-f3"><h4 class="subt">实测：和朴素版对比</h4>
+        <p>Orin，GPU 1300 MHz。9 组形状全部 PASS（tiny 的 d = 4 不在支持的 32 / 64 / 128 里，跳过），误差和朴素版一样在 1e-5 量级。</p>
+        <div class="tablewrap"><table>
+          <thead><tr><th>形状</th><th class="num">朴素版</th><th class="num">FA v1</th><th class="num">FA v1 TFLOPS</th><th class="num">加速</th></tr></thead>
+          <tbody>
+            <tr><td>smolvla_prefix</td><td class="num">1.062 ms</td><td class="num">0.201 ms</td><td class="num">1.11</td><td class="num win">5.3×</td></tr>
+            <tr><td>llm1k</td><td class="num">7.216 ms</td><td class="num">2.697 ms</td><td class="num">1.59</td><td class="num win">2.7×</td></tr>
+            <tr><td>llm2k_causal</td><td class="num">23.72 ms</td><td class="num">10.37 ms</td><td class="num">0.83</td><td class="num">2.3×</td></tr>
+            <tr><td>llm4k_d128</td><td class="num">74.22 ms</td><td class="num">83.91 ms</td><td class="num">0.82</td><td class="num">0.88×（变慢）</td></tr>
+          </tbody>
+        </table></div>
+        <p><strong>快在哪</strong>：完整的 S 不再写进显存；朴素版每个头 3 个 kernel、逐头 launch，v1 一次 launch 跑完所有头。smolvla 这种短序列、头多的形状加速最明显（45 次小 launch → 1 次）。</p>
+        <p><strong>d = 128 为什么变慢</strong>：编译时加 <code>-Xptxas -v</code>，ptxas 报每个 kernel 的寄存器用量（实测）：</p>
+        <div class="tablewrap"><table>
+          <thead><tr><th>d</th><th class="num">寄存器 / 线程</th><th class="num">溢出</th></tr></thead>
+          <tbody>
+            <tr><td>32</td><td class="num">168</td><td class="num">无</td></tr>
+            <tr><td>64</td><td class="num">245</td><td class="num">无</td></tr>
+            <tr><td>128</td><td class="num">255（上限）</td><td class="num">552 B 到 local memory</td></tr>
+          </tbody>
+        </table></div>
+        <p>每个线程要放 o[D]、s[32] 和其他变量，d = 128 时放不下，溢出的变量放在 local memory（显存，经 L1 缓存），每次用都要多一次读写。</p>
+        <p>再按 Orin 的规格（sm_87：每个 SM 64K 个寄存器、最多 164 KB shared、最多 48 个 warp）算每个 SM 能同时跑几个 warp。下表是推算，<a href="#m16-f5">ncu</a> 测出的 block 上限和每个 SM 的 warp 数与它一致：</p>
+        <div class="tablewrap"><table>
+          <thead><tr><th></th><th class="num">d = 64</th><th class="num">d = 128</th></tr></thead>
+          <tbody>
+            <tr><td>寄存器允许的 warp 数（按 256 个 / 线程）</td><td class="num">8</td><td class="num">8</td></tr>
+            <tr><td>每个 block 的 shared：(64·(d+1) + 2·32·d)·4 B</td><td class="num">33 KB</td><td class="num">64 KB</td></tr>
+            <tr><td>shared 允许的 block 数</td><td class="num">4 个 = 8 warp</td><td class="num">2 个 = 4 warp</td></tr>
+            <tr><td>每个 SM 同时能跑的 warp</td><td class="num">8 / 48</td><td class="num">4 / 48</td></tr>
+          </tbody>
+        </table></div>
+        <p>所以 d = 128 时卡住的主要是 shared 内存，不只是寄存器：每个 SM 只有 4 个 warp，一个 warp 等访存时几乎没有别的 warp 可以切换，计算单元空等。ncu 证实了 occupancy 低，但也发现 d = 128 最大的停顿其实是"等取指令"，见 <a href="#m16-f5">ncu 一节</a>。</p>
+        <p><strong>还没处理的访存问题</strong>：一个线程负责一整行，读 <code>Qs[t*D + d]</code> 时同一个 warp 的 32 个线程地址相差 D 个 float，D 是 32 的倍数，按地址看全落在同一个 bank 上，是 32 路 bank conflict（ncu 实测只多出约 18% 的 shared 访问，影响没有想象的大，见下文）；写回 <code>Oh[qi*D + c]</code> 时相邻线程地址也相差 D，不是合并写。FA2 改成多个线程分担一行，同时解决这两个问题和寄存器压力。</p>
+        </section>
+        <section class="sub" id="m16-f4"><h4 class="subt">causal 整块跳过</h4>
+        <p><strong>问题</strong>：llm2k_causal 用了 10.37 ms。llm1k 是 2.70 ms，N 翻倍、不带 causal 时计算量是 4 倍，约 10.8 ms；causal 本该省一半，实测却和 10.8 ms 差不多，说明它把全部计算都做了。原因是 ② 只做了"逐个遮掉"，对角线右上方整块都被遮掉的 K 块照样搬进 shared、照样算完。</p>
+<pre><code>N = 256，BR = 64，BC = 32
+          K块: 0   1   2   3   4   5   6   7
+Q 0-63     :  ◩   ◩   □   □   □   □   □   □
+Q 64-127   :  ■   ■   ◩   ◩   □   □   □   □
+Q 128-191  :  ■   ■   ■   ■   ◩   ◩   □   □
+Q 192-255  :  ■   ■   ■   ■   ■   ■   ◩   ◩
+■ 全部可见   ◩ 跨过对角线、部分遮掉   □ 整块遮掉</code></pre>
+        <p>在 □ 块里，所有分数都是 −∞：m_new = m，α = 1，p = 0，l 和 o 都不变。结果对（所以 PASS），但搬数据和算点积全白做了。</p>
+        <p><strong>动画 · causal 时哪些 K 块要算</strong>：每一行是一个 Q 块（一个 block），每一格是一个 K 块。切换"跳块前 / 跳块后"，看每个 block 要循环几次。</p>
+<p class="sr-only">动画：N 个 token 按 BR = 64 行分成 Q 块、按 BC = 32 个 key 分成 K 块。全部可见的块、对角线穿过的块、整块遮掉的块用三种颜色标出；跳块后循环上界 kend = min(N, q0 + BR)，整块遮掉的块不再搬也不再算。</p>
+<div class="anim" id="anim-cz-root">
+<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px;align-items:center">
+<button id="anim-cz-m0">跳块前：k0 &lt; N</button><button id="anim-cz-m1">跳块后：k0 &lt; kend</button>
+<label style="margin-left:8px">N <select id="anim-cz-n" style="font:inherit;font-size:13px"><option value="256">256</option><option value="512" selected>512</option><option value="2048">2048（llm2k）</option></select></label>
+<button id="anim-cz-pl">逐个 block 播放</button>
+</div>
+<svg id="anim-cz-sv" viewBox="0 0 680 346" width="100%" role="img" aria-label="causal 下 Q 块与 K 块的对应"></svg>
+<div id="anim-cz-res" style="font-size:14px;margin-top:4px;line-height:1.7"></div>
+</div>
+<script>
+(function(){
+const PFX='anim-cz-',$=i=>document.getElementById(PFX+i);
+const ns='http://www.w3.org/2000/svg',sv=$('sv');const BR=64,BC=32;let mode=1,cur=-1,tm=null;
+function el(t,a,x){const e=document.createElementNS(ns,t);for(const q in a)e.setAttribute(q,a[q]);if(x!==undefined)e.textContent=x;sv.appendChild(e);return e}
+function draw(){sv.innerHTML='';const N=+$('n').value,QB=Math.ceil(N/BR),KB=Math.ceil(N/BC);
+ const X0=70,Y0=34,W=590,H=270,cw=W/KB,ch=Math.min(H/QB,34);const big=KB>32;
+ el('text',{x:X0,y:16,'font-size':12,fill:'var(--muted)'},'K 块（每块 '+BC+' 个 key）→');
+ el('text',{x:4,y:16,'font-size':12,fill:'var(--muted)'},'Q 块');
+ let run=0,need=0;
+ for(let b=0;b<QB;b++){const q0=b*BR,kend=Math.min(N,q0+BR),y=Y0+b*ch;
+  if(!big||b%4===0)el('text',{x:4,y:y+ch/2+4,'font-size':big?9:11,fill:'var(--muted)'},q0+'–'+(Math.min(N,q0+BR)-1));
+  for(let k=0;k<KB;k++){const k0=k*BC,lo=k0,hi=k0+BC-1;
+   let kind=hi<=q0?0:(lo>q0+BR-1?2:1);
+   const done=mode===0?true:(k0<kend);if(done)run++;if(kind!==2)need++;
+   const active=cur===b;
+   const fill=kind===0?'var(--good)':(kind===1?'var(--amber)':(done?'#D33F3F':'transparent'));
+   el('rect',{x:X0+k*cw+0.5,y:y+0.5,width:Math.max(cw-1,0.6),height:Math.max(ch-1,0.6),fill:fill,opacity:kind===2&&!done?1:(cur>=0&&!active?0.3:(kind===2?0.55:0.8)),stroke:kind===2&&!done?'var(--line)':'none','stroke-width':0.6});}
+  if(cur===b){el('rect',{x:X0-2,y:y-1,width:W+4,height:ch+2,fill:'none',stroke:'var(--accent)','stroke-width':2,rx:3});
+   const kx=X0+Math.ceil(kend/BC)*cw;el('line',{x1:kx,y1:y-6,x2:kx,y2:y+ch+6,stroke:'var(--accent)','stroke-width':2});
+   el('text',{x:Math.min(kx+4,620),y:y+ch+16,'font-size':11,fill:'var(--accent)'},'kend = '+kend)}}
+ const LY=Y0+QB*ch+28;
+ [['var(--good)','全部可见：照常算'],['var(--amber)','对角线穿过：整块搬，逐个 mask'],['#D33F3F','整块遮掉却还在算（白做）'],['transparent','整块遮掉：跳过']].forEach((l,i)=>{const x=X0+i*150;el('rect',{x:x,y:LY-10,width:12,height:12,fill:l[0],stroke:'var(--line)','stroke-width':0.6,opacity:i===2?0.55:0.8});el('text',{x:x+16,y:LY,'font-size':11,fill:'var(--muted)'},l[1])});
+ const tot=QB*KB;
+ let msg='<strong>'+QB+'</strong> 个 Q 块 × <strong>'+KB+'</strong> 个 K 块 = '+tot+' 块。'+(mode===0?'跳块前每个 block 都把 '+KB+' 个 K 块走完：算了 '+run+' 块，其中 '+(tot-need)+' 块整块遮掉，白做了。':'跳块后循环到 kend = min(N, q0 + BR) 为止：只算 '+run+' 块，是原来的 '+Math.round(run/tot*100)+'%。');
+ if(cur>=0){const q0=cur*BR,kend=Math.min(N,q0+BR);msg+='<br>当前 block 负责第 '+q0+'–'+(Math.min(N,q0+BR)-1)+' 行：'+(mode===0?'循环 '+KB+' 次':'kend = '+kend+'，循环 '+Math.ceil(kend/BC)+' 次')+'。'}
+ if(N===2048)msg+='<br>llm2k_causal 实测：跳块前 10.37 ms，跳块后 5.80 ms。剩 52% 的块，按比例估约 5.4 ms；多出来的部分推测是各 block 工作量不均：最后一个 Q 块要跑 64 个 K 块，第一个只跑 2 个。';
+ $('res').innerHTML=msg;
+ ['m0','m1'].forEach((id,k)=>{$(id).style.borderColor=mode===k?'var(--accent)':'';$(id).style.color=mode===k?'var(--accent)':''})}
+function stop(){clearInterval(tm);tm=null}
+$('m0').onclick=()=>{mode=0;draw()};$('m1').onclick=()=>{mode=1;draw()};$('n').onchange=()=>{stop();cur=-1;draw()};
+$('pl').onclick=()=>{stop();cur=0;draw();const QB=Math.ceil(+$('n').value/BR);tm=setInterval(()=>{cur++;if(cur>=QB){stop();cur=-1}draw()},QB>16?180:600)};
+draw();
+})();
+</script>
+        <p><strong>怎么判断整块遮掉</strong>：Q 块里最大的行号是 q0 + BR − 1。如果一个 K 块的第一个 key k0 比它还大，这块里每个 key 都在所有行的后面。所以循环只要跑到 k0 &lt; q0 + BR，再不超过 N：</p>
+<pre><code>int kend = causal ? min(N, q0 + BR) : N;
+for (int k0 = 0; k0 &lt; kend; k0 += BC) { ... }</code></pre>
+        <p><strong>不会漏</strong>：一个 K 块只要有一个 key ≤ q0 + BR − 1，就有行要看它；这时它最小的 key k0 也 ≤ q0 + BR − 1，即 k0 &lt; kend，一定进循环。<strong>不会多</strong>：循环停下时 k0 ≥ q0 + BR，这块每个 key 都大于最后一行的编号。用测试台的 causal_odd（N = 100，BR = 64，BC = 32）代入：Q 块 0 的 kend = 64，跑 k0 = 0、32；Q 块 1（第 64–99 行）的 kend = min(100, 128) = 100，跑 k0 = 0、32、64、96。</p>
+        <p><strong>为什么要和 N 取 min</strong>：最后一个 Q 块的行不满，q0 + BR 会超过 N。BC = 32 时碰巧不影响；如果 BC = 16，不取 min 会多跑一个 k0 = 112 的块，整块在 N 外面，搬进来是 0、分数被 <code>kj &gt;= N</code> 设成 −∞，结果对但白做一块。</p>
+        <p><strong>三种块各由哪段代码处理</strong>：</p>
+        <div class="tablewrap"><table>
+          <thead><tr><th>块</th><th>里面是什么</th><th>搬不搬</th><th>谁负责</th></tr></thead>
+          <tbody>
+            <tr><td>■</td><td>全部可见</td><td>搬，照常算</td><td>不用遮</td></tr>
+            <tr><td>◩</td><td>对角线穿过，可见和遮掉混在一起</td><td>整块搬</td><td>② 里的 <code>causal &amp;&amp; kj &gt; qi</code> 逐个设成 −∞</td></tr>
+            <tr><td>□</td><td>全部遮掉</td><td>不搬，直接跳过</td><td>循环上界 kend</td></tr>
+          </tbody>
+        </table></div>
+        <p>每次搬的都是一整块 K，要决定的只是搬哪些块。两段代码合起来才是完整的 causal。每个 Q 块都会跑 K 块 0，key 0 对任何行都可见，所以不会出现 NaN。</p>
+        <p><strong>为什么改 k0 循环，不改搬运的 r 循环</strong>：k0 循环决定"第几个 K 块"；里面的 <code>for r &lt; BC·D/BR</code> 是 64 个线程怎么分工把<strong>一个</strong>块搬完（BC = 32、D = 64 时每人搬 32 次）。只改 r 循环省不了时间：外层还是跑满，② ③ 每块照样算，而每个线程每块搬约 32×2 个数、算约 32×64×2 次乘加，时间主要在计算上；而且 Ks 里会留着上一块的旧数据，只是碰巧被 −∞ 遮住，很容易出错。</p>
+        <p><strong>同步安全</strong>：同一个 block 的线程 q0 相同，算出的 kend 相同，循环次数一样，都会走到每一个 <code>__syncthreads()</code>。</p>
+        <p><strong>实测</strong>（Orin，1300 MHz）：</p>
+        <div class="tablewrap"><table>
+          <thead><tr><th>形状</th><th class="num">跳块前</th><th class="num">跳块后</th><th>说明</th></tr></thead>
+          <tbody>
+            <tr><td>causal_odd</td><td class="num">PASS</td><td class="num">PASS</td><td>误差和朴素版一样</td></tr>
+            <tr><td>llm2k_causal</td><td class="num">10.37 ms</td><td class="num win">5.83 ms</td><td>PASS，快 1.8×；1.47 TFLOPS，接近不带 causal 的 llm1k（1.61）</td></tr>
+            <tr><td>llm1k（不带 causal，对照）</td><td class="num">2.70 ms</td><td class="num">2.67 ms</td><td>不受影响</td></tr>
+          </tbody>
+        </table></div>
+        <p><strong>估算和实测的差距</strong>：llm2k_causal 有 32 个 Q 块，每块最多 64 个 K 块；第 b 个 Q 块只需要跑 2b + 2 个。总共 Σ(2b + 2) = 1056 块，原来 32 × 64 = 2048 块，剩 52%，估算约 5.4 ms，实测 5.83 ms。推测：各 block 工作量不一样，最后一个 Q 块要跑 64 个 K 块、第一个只跑 2 个，后面那些重的 block 拖慢了收尾（未验证）。这是 FA2 要处理的负载均衡问题。</p>
+        </section>
+        <section class="sub" id="m16-f5"><h4 class="subt">ncu：两种 d 各卡在哪</h4>
+        <p><strong>要查的问题</strong>：d = 64 时 v1 比朴素版快 2.7 倍，d = 128 时反而慢 13%。先列四个怀疑点，每个对应一组 ncu 指标；再拿 d = 64（llm1k）当对照，两边差最大的一项就是 d = 128 变慢的原因。</p>
+        <div class="tablewrap"><table>
+          <thead><tr><th>怀疑点</th><th>看什么</th><th>如果是它，会看到</th></tr></thead>
+          <tbody>
+            <tr><td>① warp 太少</td><td>Occupancy：Block Limit Shared Mem / Registers、Achieved Occupancy</td><td>d = 128 约 8%，限制来自 shared</td></tr>
+            <tr><td>② 寄存器溢出</td><td>local memory 读写字节数</td><td>d = 128 有大量 local 读写，d = 64 为 0</td></tr>
+            <tr><td>③ bank conflict</td><td>shared 冲突次数 / 总访问轮数</td><td>两种 d 都高（通用的慢，不是 d = 128 特有）</td></tr>
+            <tr><td>④ 线程在等什么</td><td>stall 原因</td><td>long_scoreboard 高 → 等显存或溢出变量；short_scoreboard / mio_throttle 高 → 等 shared；barrier 高 → 等同步</td></tr>
+          </tbody>
+        </table></div>
+<pre><code>sudo ncu --kernel-name regex:flash_v1 --launch-count 1 \
+     --section SpeedOfLight --section Occupancy --section LaunchStats --section WarpStateStats \
+     ./attention_bench llm4k_d128
+# 第二次只取指标：
+#   smsp__average_warps_issue_stalled_{no_instruction,short_scoreboard,long_scoreboard,
+#        mio_throttle,barrier,wait,math_pipe_throttle}_per_issue_active.ratio
+#   l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum / l1tex__data_pipe_lsu_wavefronts_mem_shared_op_ld.sum
+#   l1tex__t_bytes_pipe_lsu_mem_local_op_{ld,st}.sum</code></pre>
+        <p class="small muted"><code>--kernel-name</code> 只分析 flash 这个 kernel；<code>--launch-count 1</code> 只分析第一次 launch（ncu 会把它重放很多遍，每条要一两分钟）。Orin 上的 ncu 2022.2.1 里 <code>MemoryWorkloadAnalysis_Tables</code> 没有打印内容，所以冲突和溢出改用 <code>--metrics</code> 直接取。</p>
+        <div class="tablewrap"><table>
+          <thead><tr><th>指标（Orin 1300 MHz）</th><th class="num">d = 64（llm1k）</th><th class="num">d = 128（llm4k_d128）</th></tr></thead>
+          <tbody>
+            <tr><td>每个 SM 的 block 上限：受 shared / 受寄存器</td><td class="num">4 / 4</td><td class="num">2 / 4</td></tr>
+            <tr><td>每个 SM 实际的 warp（occupancy）</td><td class="num">7.71（16.7%）</td><td class="num">4.00（8.3%）</td></tr>
+            <tr><td>Compute（SM 忙的比例）</td><td class="num">45.8%</td><td class="num">22.5%</td></tr>
+            <tr><td>L1 / shared 吞吐</td><td class="num">81.6%</td><td class="num">42.2%</td></tr>
+            <tr><td>平均隔几个周期发一条指令</td><td class="num">4.22</td><td class="num">4.46</td></tr>
+            <tr><td>├ 等取指令（no_instruction）</td><td class="num">0.01</td><td class="num win">2.09（47%）</td></tr>
+            <tr><td>├ 等 shared（mio_throttle + short_scoreboard）</td><td class="num win">2.12（50%）</td><td class="num">0.47</td></tr>
+            <tr><td>├ 等显存或溢出变量（long_scoreboard）</td><td class="num">0.12</td><td class="num">0.10</td></tr>
+            <tr><td>├ 等 <code>__syncthreads</code>（barrier）</td><td class="num">0.04</td><td class="num">0.01</td></tr>
+            <tr><td>└ 其他（wait、发指令本身的 1 个周期）</td><td class="num">约 1.9</td><td class="num">约 1.8</td></tr>
+            <tr><td>bank conflict 多出来的 shared 访问</td><td class="num">17%</td><td class="num">18%</td></tr>
+            <tr><td>寄存器溢出的读写</td><td class="num">0</td><td class="num">1.17 GB 读 + 1.18 GB 写</td></tr>
+          </tbody>
+        </table></div>
+        <p><strong>block 上限是怎么算出来的</strong>：launch 时 <code>smem = (BR·(D+1) + 2·BC·D)·4</code>，d = 128 是 65792 B，CUDA 再给每个 block 留 1 KB，实际 66816 B；sm_87 每个 SM 最多 167936 B shared，167936 ÷ 66816 = 2.5，向下取整 2 个 block。每个 block 64 个线程 = 2 个 warp，所以每个 SM 4 个 warp。寄存器这边：255 个按 8 的倍数取整成 256，一个 warp 8192 个，65536 ÷ 8192 = 8 个 warp。两项取最小，d = 128 卡在 shared。</p>
+        <p><strong>Compute 的数字是怎么对上的</strong>：Ampere 每个 SM 分 4 个分区，每个分区一个 warp 调度器，每个周期从手下"准备好"的 warp 里挑一个发一条指令。d = 128 时 4 个 warp 分给 4 个调度器，每个调度器只有 1 个 warp；这个 warp 平均 4.46 个周期才发一条，调度器只有 1/4.46 ≈ 22% 的时间在干活，正好是 Compute 22.5%。d = 64 每个调度器 2 个 warp，2/4.22 ≈ 47%，对上 45.8%。</p>
+<pre><code>每个调度器 1 个 warp：             每个调度器 4 个 warp：
+周期   1 2 3 4 5 6 7 8              周期   1 2 3 4 5 6 7 8
+warp A 算读等等等等等算              warp A 算读等等等等算…
+调度器 ✓ ✓ 空空空空空✓              warp B   算读等等等等…
+                                    warp C     算读等等等…
+                                    warp D       算读等等…
+                                    调度器 ✓ ✓ ✓ ✓ ✓ ✓ ✓ ✓</code></pre>
+        <p>这叫<strong>延迟隐藏</strong>：单个 warp 的等待没有变短，只是被别的 warp 的工作填满。能隐藏延迟的不只是 warp 多：单个 warp 里连续发几条互不依赖的指令（ILP，② 里 32 个点积互相独立，这一点已经有了），以及减少等待本身（不溢出、不冲突）。</p>
+        <p><strong>结论 1：d = 128 主要卡在"指令太多"</strong>。等待里一半是等取指令，d = 64 几乎没有。<code>#pragma unroll</code> 把 32 × 128 的点积和 32 × 128 的 o 更新全部展开成直线代码，用 <code>cuobjdump</code> 数机器指令：</p>
+        <div class="tablewrap"><table>
+          <thead><tr><th>d</th><th class="num">指令数</th><th class="num">代码大小（16 B / 条）</th><th class="num">FFMA</th><th class="num">LDL / STL（溢出读写）</th></tr></thead>
+          <tbody>
+            <tr><td>32</td><td class="num">3680</td><td class="num">59 KB</td><td class="num">2190</td><td class="num">0</td></tr>
+            <tr><td>64</td><td class="num">6608</td><td class="num">106 KB</td><td class="num">4238</td><td class="num">0</td></tr>
+            <tr><td>128</td><td class="num">12656</td><td class="num">202 KB</td><td class="num">8334</td><td class="num">345</td></tr>
+          </tbody>
+        </table></div>
+        <p>推测：202 KB 的代码超出了指令缓存，warp 只好经常停下来等取指令；NVIDIA 没有公开指令缓存的大小，这一点是从 d = 64 / 128 的对照推出来的。每个 SM 只有 4 个 warp 让它更严重：一个 warp 在等指令时几乎没有别人能顶上。</p>
+        <p>溢出产生了 2.3 GB 的 local 读写，但 long_scoreboard 只有 0.10，说明溢出的数据大多在 L1 里命中了，<strong>不是主要原因</strong>。345 条 LDL / STL 和 ptxas 报的 552 B 溢出对得上。</p>
+        <p><strong>结论 2：d = 64 主要卡在"读 shared 太多"</strong>。等待里一半是等 shared，L1 吞吐已经 82%。原因是一个线程只负责一行：从 Ks、Vs 读进来的每个数只给自己这一行用一次。机器码里 FFMA 和 LDS 大约 4 : 1，也就是每读一次 shared（一次 LDS.128 读 4 个数）只够做 4 次乘加。这和 GEMM 从 gemm_tiled 到 gemm_reg 之前遇到的是同一个问题。</p>
+        <p><strong>调 BR 为什么没用</strong>：Qs 的大小是 BR × (D+1)，每多一个 warp 就要多放 32 行 Q，d = 128 时约 16.5 KB。BR = 32 / 64 / 128 时每个 SM 分别是 3 / 4 / 4 个 warp。根子在"一个线程负责一整行"：每个线程拿着 o[D] 和 s[BC]（寄存器满）、每个 warp 占很多 shared（warp 少）、读进来的数只用一次（shared 读太多）。FA2 改分工，三件事一起解决。</p>
+        <p>易错：按地址推算读 <code>Qs[t*D + d]</code> 是 32 路 bank conflict，以为影响很大；ncu 实测冲突只多出 17～18% 的访问。从机器码里读 shared 的条数看，编译器很可能每一块只把这一行 Q 读进寄存器一次、之后重复用，所以读 Qs 的次数很少（推测，未直接验证）。按地址推出来的冲突要用 ncu 核对次数，再判断值不值得改。</p>
+        </section>
+      </div>
+
+      <div class="blk ch" id="m16-ch-fa2"><h3><span class="chn">4</span>手写 FA2</h3>
+        <section class="sub" id="m16-g1"><h4 class="subt">两个小 GEMM 与寄存器分块</h4>
+        <p><strong>要解决的问题</strong>：ncu 显示 d = 64 时 warp 一半时间在等 shared，因为每做 1 次乘加就要从 shared 读 1 个数。换个角度看，一个 block 每处理一个 K 块，其实是在做两个小 GEMM：</p>
+<pre><code>S_块  =  Q_块 · K_块ᵀ        [64×D] · [D×32]  → [64×32]
+O_块 +=  P_块 · V_块         [64×32] · [32×D] → [64×D]</code></pre>
+        <p>FA v1 做这两个 GEMM 的方式是"一个线程算输出的一整行"，相当于 GEMM 停在 gemm_tiled 那一步。gemm_reg 当时变快，是因为每个线程算 C 的一个 8×8 小块（<code>BM = BN = 128，BK = 8，TM = TN = 8</code>，256 个线程）：对每个 kk，从 As 读 8 个数、从 Bs 读 8 个数，做一个 8×8 的外积，64 次乘加全在寄存器里，读进来的每个 a、b 都用 8 次。</p>
+        <p><strong>规律</strong>：小块边长为 T 时，每一步读 2T 个数、做 T² 次乘加，每读 1 个数能做 T/2 次乘加。</p>
+        <div class="tablewrap"><table>
+          <thead><tr><th>每个线程的小块</th><th class="num">每步读几个</th><th class="num">每步算几次</th><th class="num">每读 1 个数做几次乘加</th><th>实例</th></tr></thead>
+          <tbody>
+            <tr><td>1×1</td><td class="num">2</td><td class="num">1</td><td class="num">0.5</td><td>gemm_tiled，4096³ 614 GFLOPS</td></tr>
+            <tr><td>4×4</td><td class="num">8</td><td class="num">16</td><td class="num">2</td><td></td></tr>
+            <tr><td>8×8</td><td class="num">16</td><td class="num">64</td><td class="num">4</td><td>gemm_reg，1744 GFLOPS</td></tr>
+          </tbody>
+        </table></div>
+        <p><strong>T 为什么不是越大越好</strong>：c 有 T² 个数，全要放在寄存器里。T = 8 时 c 占 64 个，gemm_reg 一共 127～149 个，不溢出；T = 16 时光 c 就 256 个，超过每个线程 255 个的上限。T 越大，每个 SM 能放的 warp 也越少。FA 里每个线程还要拿着 o 和 m、l，所以小块比 GEMM 小：S 取 4×4，O 取 4×(D/8)。</p>
+        <p>易错：把比例算成"读 2N²、算 N⁴"。指数多了一层：每一步读 2T 个、算 T² 次；整个 K 循环走 K 步，读 2T·K、算 T²·K，比例还是 T/2。</p>
+        </section>
+        <section class="sub" id="m16-g2"><h4 class="subt">线程分工与 shared 排布</h4>
+        <p>一个 block 仍然负责 64 行 Q（BR = 64，BC = 32），线程改成 128 个（4 个 warp），编号 <code>ty = tid / 8</code>（0–15）、<code>tx = tid % 8</code>（0–7）。行和列都用<strong>跨步</strong>分配，和 GEMM 交错分工消 bank conflict 是同一个办法：</p>
+        <div class="tablewrap"><table>
+          <thead><tr><th>线程 (ty, tx) 负责</th><th>编号</th><th class="num">个数</th></tr></thead>
+          <tbody>
+            <tr><td>行</td><td>ty, ty+16, ty+32, ty+48</td><td class="num">RM = 4</td></tr>
+            <tr><td>S 的列（key）</td><td>tx, tx+8, tx+16, tx+24</td><td class="num">RN = 4</td></tr>
+            <tr><td>O 的列（维度）</td><td>tx, tx+8, tx+16, …</td><td class="num">RD = D/8（d = 64 时 8，d = 128 时 16）</td></tr>
+          </tbody>
+        </table></div>
+        <p><strong>和 v1 比，变的只有 block 里面</strong>：blockIdx 的含义完全不变（blockIdx.x 选第几个 64 行的 Q 块，blockIdx.y 选哪个 (b, h)），一个 block 仍负责 Q 的 64 行配上所有 K 块。变的是这 64 行的活怎么分给线程：v1 只按行分，一个线程包一整行；v2 行和列都拆，每个线程拿一个"方一点的小块"。</p>
+        <div class="tablewrap"><table>
+          <thead><tr><th>每个线程（d = 64）</th><th>v1（64 线程，只按行分）</th><th>v2（128 线程，行列都分）</th></tr></thead>
+          <tbody>
+            <tr><td>S 里负责</td><td>1 行 × 32 列 = 32 格</td><td>4 行 × 4 列 = 16 格</td></tr>
+            <tr><td>O 里负责</td><td>1 行 × 64 列 = 64 格</td><td>4 行 × 8 列 = 32 格</td></tr>
+            <tr><td>寄存器里的 o</td><td>o[64]</td><td>o[4][8] = 32 个</td></tr>
+          </tbody>
+        </table></div>
+        <p>格子总数没有少：16 格 × 128 线程 = 2048 = 64 × 32。四个常量就是"每个线程分到几份"：<code>RM = BR/TY = 64/16 = 4</code>（行），<code>RN = BC/TX = 32/8 = 4</code>（S 的列），<code>RD = D/TX = 8</code>（O 的列，d = 128 时 16）。代价是一行被 8 个 tx 分着算，求这一行的最大值和总和时要用 shuffle 交换，见下一节。</p>
+        <p><strong>行号在两个 GEMM 里保持一样</strong>：一个线程在 S 里负责哪 4 行，在 O 里也负责同样的 4 行，softmax 对这 4 行算出的 m、l 可以直接拿来缩放这 4 行的 o。每个线程的寄存器：o 是 4×8 = 32 个（d = 128 时 64 个）、s 是 16 个、m 和 l 各 4 个，比 v1 的 230～255 个少得多。</p>
+        <p><strong>例子</strong>：线程 (ty = 2, tx = 5) 在 S 里负责第 2、18、34、50 行和第 5、13、21、29 个 key；d = 64 时在 O 里负责同样 4 行的第 5、13、21、…、61 维。</p>
+        <div class="tablewrap"><table>
+          <thead><tr><th>数组</th><th>形状</th><th>线程怎么读</th><th>冲突吗</th></tr></thead>
+          <tbody>
+            <tr><td>Qs</td><td>[BR][D+1]</td><td>固定 d 读 Qs[行][d]；warp 里 4 个 ty 读相邻 4 行，每行多 1 个空位，bank 依次错开 1</td><td>不冲突</td></tr>
+            <tr><td>Ks</td><td>[BC][D+1]</td><td>固定 d 读 Ks[key][d]；8 个 tx 读相邻 8 行</td><td>不冲突</td></tr>
+            <tr><td>Vs</td><td>[BC][D]</td><td>固定 j 读 Vs[j][tx+8c]；8 个 tx 读相邻地址</td><td>不冲突</td></tr>
+            <tr><td>Ps</td><td>[BR][BC+1]</td><td>固定 j 读 Ps[行][j]；4 个 ty 读相邻 4 行</td><td>不冲突</td></tr>
+          </tbody>
+        </table></div>
+        <div class="tablewrap"><table>
+          <thead><tr><th></th><th class="num">d = 64</th><th class="num">d = 128</th></tr></thead>
+          <tbody>
+            <tr><td>每个 block 的 shared</td><td class="num">41.6 KB</td><td class="num">74.4 KB</td></tr>
+            <tr><td>每个 SM 放几个 block</td><td class="num">4</td><td class="num">2</td></tr>
+            <tr><td>每个 SM 的 warp（v1 为对照）</td><td class="num">16（v1：8）</td><td class="num">8（v1：4）</td></tr>
+            <tr><td>每个 K 块每个线程的乘加（粗估）</td><td class="num">约 2000（v1：约 4100）</td><td class="num">约 4100（v1：约 8200）</td></tr>
+            <tr><td>每次乘加读 shared 几个数</td><td class="num">约 0.25～0.5（v1：约 1）</td><td class="num">同左</td></tr>
+          </tbody>
+        </table></div>
+        <p>每个线程的循环体短了一半，展开后的代码也跟着变短，取指令的压力会小很多。实测见<a href="#m16-g6">v2 对 v1</a>：d = 128 快 2.2 倍，d = 64 只快约 8%。</p>
+        </section>
+        <section class="sub" id="m16-g3"><h4 class="subt">行内归约与 P 的交换</h4>
+        <p>这样分工带来两个新问题。<strong>一行的分数分在 8 个线程手里</strong>：第 2 行的 32 个分数在 tx = 0…7 这 8 个线程手里，每人 4 个。因为 <code>tid = ty·8 + tx</code>、<code>lane = tid % 32</code>，同一个 ty 的 8 个线程正好是 warp 里相邻的 8 条 lane（lane 8·(ty%4) … 8·(ty%4)+7），可以用 shuffle 交换，和 softmax 的 warp 版同一个写法，只是 3 次（8 条 lane）而不是 5 次（32 条）：</p>
+<pre><code>每个线程先求自己 4 个分数的最大值： [3, 1, 4, 1, 5, 9, 2, 6]   （lane 0..7）
+xor 4：                            [5, 9, 4, 6, 5, 9, 4, 6]
+xor 2：                            [5, 9, 5, 9, 5, 9, 5, 9]
+xor 1：                            [9, 9, 9, 9, 9, 9, 9, 9]   ← 8 个线程都拿到整行最大值
+
+mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 4));
+mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 2));
+mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 1));    // 求和同理，fmaxf 换成 +</code></pre>
+        <p><strong>P·V 需要整行的 P</strong>：线程 (2, 5) 只算出了自己那几列的 p，可算 o 时要用这 4 行的全部 32 个 p。所以先把 p 写进 Ps，同步一次，再按 j = 0…31 读回整行。</p>
+<pre><code>（一个 block 负责 64 行 Q；128 个线程排成 16×8）
+⓪ 一起把 Q 块搬进 Qs；m = −∞，l = 0，o = 0
+for k0 = 0; k0 &lt; kend; k0 += BC:
+    ① 一起把 K、V 块搬进 Ks、Vs                         __syncthreads
+    ② s[4][4] = Q 的 4 行 × K 的 4 列（沿 d 做外积）；乘 scale；越界或 causal 遮掉 → −∞
+    ③ 每行：自己 4 个的最大值 → shuffle xor 4,2,1 → m_new；α = exp(m − m_new)
+           s = exp(s − m_new)；4 个之和 → shuffle 求和；l = l·α + sum；o *= α；m = m_new
+    ④ 把 s 写进 Ps                                       __syncthreads
+    ⑤ o[4][D/8] += P 的 4 行 × V 的 D/8 列（沿 j 做外积）  __syncthreads
+⑥ 写回 O = o / l</code></pre>
+        <p><strong>易错</strong>：⓪ 搬 Q 块时，从全局内存读要加上这个块的起点 q0，并把超出 N 的行补 0。漏了 q0，每个 block 都会去读第 0–63 行，结果只有第一个 Q 块是对的。</p>
+<pre><code>Qs[row * (D + 1) + col] = (q0 + row &lt; N) ? Qh[size_t(q0) * D + idx] : 0.0f;</code></pre>
+        </section>
+        <section class="sub" id="m16-g4"><h4 class="subt">读 K 与读 V</h4>
+        <p><strong>要分清的问题</strong>：代码里同时出现 RM、RN、RD、TY、TX、ty、tx，很容易把"一共几组线程"和"每个线程负责几个"混在一起，也容易以为一个线程从 K 里取的数是 RN × RD 个。这一节把这几个名字拆开，再看一个线程在两个小 GEMM 里分别读什么。</p>
+        <div class="tablewrap"><table>
+          <thead><tr><th>名字</th><th>是什么</th><th class="num">d = 64 时</th></tr></thead>
+          <tbody>
+            <tr><td>TY / TX（常量）</td><td>行方向 / 列方向上<strong>一共有几组线程</strong></td><td class="num">16 / 8</td></tr>
+            <tr><td>ty / tx（每个线程不同）</td><td><strong>我是第几组</strong>：tid / 8、tid % 8</td><td class="num">0…15 / 0…7</td></tr>
+            <tr><td>RM</td><td>每个线程负责几行 = BR / TY</td><td class="num">4</td></tr>
+            <tr><td>RN</td><td>在 S 里每个线程负责几列（几个 key）= BC / TX</td><td class="num">4</td></tr>
+            <tr><td>RD</td><td>在 O 里每个线程负责几列（几维）= D / TX</td><td class="num">8（d = 128 时 16）</td></tr>
+            <tr><td>NT</td><td>一个 block 的线程数 = TY × TX</td><td class="num">128</td></tr>
+          </tbody>
+        </table></div>
+        <p><strong>行和列分开切</strong>：O 块是 BR 行 × D 列。行只除以 TY，列只除以 TX，两者互不影响。所以 RD = D / TX，和 BR 没有关系；一个线程的格子总数是 RM × RD = BR·D / NT = 32，乘上 128 个线程正好是 64 × 64。</p>
+        <p>易错：把 RD 写成 D·TX / BR。d = 64、BR = 64、TX = 8 时它碰巧也等于 8，因为恰好 TX² = BR。换成 BR = 128（TY = 32、TX = 8），正确值仍是 8，这个式子却给出 4。BR 变了只影响每个线程负责几行（RM），不影响列数。</p>
+        <p><strong>TX 是列之间的间隔</strong>，不是每个线程负责几列。线程 tx 负责的列是 tx、tx+8、tx+16……，8 个 tx 轮流就把所有列覆盖了：</p>
+<pre><code>O 的列：  0  1  2  3  4  5  6  7 | 8  9 10 11 12 13 14 15 | 16 …
+谁负责：  0  1  2  3  4  5  6  7 | 0  1  2  3  4  5  6  7 | 0 …   （tx 的值）
+
+线程 tid = 45：ty = 45 / 8 = 5，tx = 45 % 8 = 5
+  行：   ty + TY·i  = 5, 21, 37, 53                  → RM = 4
+  S 列： tx + TX·jj = 5, 13, 21, 29                  → RN = 4 个 key
+  O 列： tx + TX·c  = 5, 13, 21, …, 61               → RD = 8 维</code></pre>
+        <p><strong>RN 和 RD 属于两个不同的 GEMM，从不相乘</strong>。S 的"列"是 key 的编号，O 的"列"是维度编号。K 只在 ② 里用，V 只在 ⑤ 里用：</p>
+        <div class="tablewrap"><table>
+          <thead><tr><th>线程 (ty = 5, tx = 5)</th><th>② S = Q·Kᵀ，读 Ks</th><th>⑤ O += P·V，读 Vs</th></tr></thead>
+          <tbody>
+            <tr><td>沿哪个方向累加</td><td>沿 d，走 D = 64 步</td><td>沿 j（key），走 BC = 32 步</td></tr>
+            <tr><td>每步读什么</td><td>4 个 q（RM）+ 4 个 k（RN），做 16 次乘加</td><td>4 个 p（RM）+ 8 个 v（RD），做 32 次乘加</td></tr>
+            <tr><td>读哪些</td><td>自己 4 个 key（5、13、21、29）的<strong>全部 64 维</strong></td><td><strong>全部 32 个 key</strong> 的自己 8 维（5、13、…、61）</td></tr>
+            <tr><td>一共读几个</td><td class="num">RN × D = 256</td><td class="num">BC × RD = 256</td></tr>
+          </tbody>
+        </table></div>
+        <p>一句话：<strong>K 是"少数几行，读整行"，V 是"所有行，只读几列"</strong>。区别来自两个 GEMM 累加的方向不同。</p>
+        <p><strong>i 和 jj 是"我自己的第几个"</strong>：i 是这个线程 4 行里的第几行（0…RM−1），jj 是它 4 个 key 里的第几个（0…RN−1）。它们是两个独立的循环，要走遍全部 4 × 4 = 16 种组合，s[i][jj] 就是第 i 行和第 jj 个 key 的分数；如果只算 i = jj，就只剩对角线 4 格。这正是外积：qv[i] 被用 4 次，kv[jj] 也被用 4 次，读进来的数靠两两组合才能复用。</p>
+<pre><code>float s[RM][RN] = {};
+for (int d = 0; d &lt; D; ++d) {
+    float qv[RM], kv[RN];
+    for (int i = 0; i &lt; RM; ++i)   qv[i]  = Qs[(ty + TY * i)  * (D + 1) + d];
+    for (int jj = 0; jj &lt; RN; ++jj) kv[jj] = Ks[(tx + TX * jj) * (D + 1) + d];
+    for (int i = 0; i &lt; RM; ++i)
+        for (int jj = 0; jj &lt; RN; ++jj)
+            s[i][jj] += qv[i] * kv[jj];      // 16 次乘加
+}
+// d 走完后，线程 (5, 5) 的 s[2][1] = q₃₇ · k₁₃</code></pre>
+        <p>RM 和 RN 只是碰巧都等于 4。把 BC 改成 64，RN 就变成 8，s 是 4×8，所以两个循环的上界要分开写。下标用 jj 而不是 j，是因为 j 留给 ⑤：⑤ 里 j 走遍这一块的全部 32 个 key，jj 只数自己那 4 个。</p>
+        <p><strong>示意图</strong>：拖动 ty、tx 选一个线程（d = 64，BR = 64，BC = 32）。橙色是这个线程读或算的格子，浅蓝是同一个 warp 里其余 31 个线程合起来覆盖的范围。拖 tx 时 Ks 里亮的 4 行、Vs 里亮的 8 列跟着动；拖 ty 只改变 Qs、S、Ps、O 里亮的行。</p>
+<div class="anim" id="anim-fv-root">
+<div style="display:flex;gap:14px;flex-wrap:wrap;margin-bottom:8px;align-items:center">
+<label>ty <input type="range" min="0" max="15" value="5" id="anim-fv-ty" style="width:120px"> <span id="anim-fv-tyo" style="font-family:var(--f-mono)">5</span></label>
+<label>tx <input type="range" min="0" max="7" value="5" id="anim-fv-tx" style="width:90px"> <span id="anim-fv-txo" style="font-family:var(--f-mono)">5</span></label>
+</div>
+<svg id="anim-fv-sv" viewBox="0 0 680 478" width="100%" role="img" aria-label="FA2 中一个线程在 Qs、Ks、Vs、Ps 里读哪些数，在 S、O 里算哪些格子"></svg>
+<div id="anim-fv-res" style="font-size:14px;margin-top:4px;line-height:1.7"></div>
+</div>
+<script>
+(function(){
+const PFX='anim-fv-',$=i=>document.getElementById(PFX+i);
+const ns='http://www.w3.org/2000/svg',sv=$('sv');const BR=64,BC=32,D=64,TY=16,TX=8,C=3,ME='#D85A30';
+function el(t,a,x){const e=document.createElementNS(ns,t);for(const q in a)e.setAttribute(q,a[q]);if(x!==undefined)e.textContent=x;sv.appendChild(e);return e}
+function grid(x,y,R,N,name,sub){el('text',{x:x,y:y-18,'font-size':12,'font-weight':600,fill:'var(--ink)'},name);el('text',{x:x,y:y-5,'font-size':11,fill:'var(--muted)'},sub);
+ el('rect',{x:x,y:y,width:N*C,height:R*C,fill:'var(--bg)',stroke:'var(--line)'});
+ return (r,c,h,w,me)=>el('rect',{x:x+c*C,y:y+r*C,width:w*C,height:h*C,fill:me?ME:'var(--accent)',opacity:me?0.95:0.25})}
+function draw(){sv.innerHTML='';const ty=+$('ty').value,tx=+$('tx').value;$('tyo').textContent=ty;$('txo').textContent=tx;
+ const tid=ty*TX+tx,w=tid>>5,lane=tid&31;
+ const rows=[0,1,2,3].map(i=>ty+TY*i),wr=[];for(let t=4*w;t<4*w+4;t++)for(let i=0;i<4;i++)wr.push(t+TY*i);
+ const keys=[0,1,2,3].map(j=>tx+TX*j),dims=[];for(let c=0;c<D/TX;c++)dims.push(tx+TX*c);
+ const q=grid(10,40,BR,D,'Qs  64 × 64','② 读：自己 4 行的整行');wr.forEach(r=>q(r,0,1,D,false));rows.forEach(r=>q(r,0,1,D,true));
+ const k=grid(240,40,BC,D,'Ks  32 × 64','② 读：自己 4 个 key 的整行');k(0,0,BC,D,false);keys.forEach(r=>k(r,0,1,D,true));
+ const v=grid(470,40,BC,D,'Vs  32 × 64','⑤ 读：全部 key 的自己 8 维');v(0,0,BC,D,false);dims.forEach(c=>v(0,c,BC,1,true));
+ const s=grid(10,280,BR,BC,'S（寄存器）','② 算：4 × 4 格');wr.forEach(r=>s(r,0,1,BC,false));rows.forEach(r=>keys.forEach(c=>s(r,c,1,1,true)));
+ const p=grid(240,280,BR,BC,'Ps  64 × 32','④ 写自己 16 格，⑤ 读 4 行整行');wr.forEach(r=>p(r,0,1,BC,false));rows.forEach(r=>p(r,0,1,BC,true));
+ const o=grid(470,280,BR,D,'O（寄存器）','⑤ 算：4 × 8 格');wr.forEach(r=>o(r,0,1,D,false));rows.forEach(r=>dims.forEach(c=>o(r,c,1,1,true)));
+ $('res').innerHTML='线程 tid = '+tid+'（warp '+w+'，lane '+lane+'）。行 '+rows.join('、')+'；S 里的 key '+keys.join('、')+'；O 里的维 '+dims.join('、')+'。从 Ks 读 4 × 64 = 256 个，从 Vs 读 32 × 8 = 256 个。同一个 warp 的 8 个 tx 合起来把 Ks、Vs 读满。'}
+$('ty').oninput=draw;$('tx').oninput=draw;draw();
+})();
+</script>
+        </section>
+        <section class="sub" id="m16-g5"><h4 class="subt">块内编号、跨步与同步</h4>
+        <p><strong>块内编号换成全局编号</strong>：Qs、Ks 里只放了一块，读 shared 用块内编号；越界和 causal 判断比的是真正的 token 位置，要加上块的起点：</p>
+<pre><code>query = q0 + ty + TY·i      // q0 = blockIdx.x · BR
+key   = k0 + tx + TX·jj     // k0 = 第几个 K 块 · BC
+
+例：blockIdx.x = 2 → q0 = 128；第 4 个 K 块 → k0 = 96
+线程 (5, 5) 的 s[2][1]：块内行 37 → query = 165；块内 key 13 → key = 109
+key &lt; N（N = 241）且 key ≤ query → 不遮，s = dot · scale</code></pre>
+        <p>和 v1 对应：v1 是 <code>qi = q0 + t</code>、<code>kj = k0 + j</code>，判断式完全一样，只是 v2 每个线程有 16 个格子，要各判断一次。</p>
+        <p><strong>为什么用跨步而不是连续分配</strong>：一个线程的 4 × 8 格在图里像撒芝麻一样分散在整块里，格子数和连续分一个 4 × 8 方块一样，区别只在一个 warp 同一时刻读的地址挨不挨着。以 ⑤ 读 Vs 为例，8 个 tx 同时读自己的第 1 维：</p>
+        <div class="tablewrap"><table>
+          <thead><tr><th>分法</th><th>tx = 0、1、…、7 读的列</th><th>结果</th></tr></thead>
+          <tbody>
+            <tr><td>跨步：列 = tx + 8c</td><td>0、1、…、7</td><td>相邻地址，不冲突</td></tr>
+            <tr><td>连续：列 = 8·tx + c</td><td>0、8、…、56</td><td>间隔 8 个 float，落到相同 bank，冲突</td></tr>
+          </tbody>
+        </table></div>
+        <p>行也一样：一个 warp 里的 4 个 ty 读 Qs、Ps 时，跨步分配让它们读相邻的 4 行。这和 GEMM 交错分工的道理相同，当时 bank conflict 从 8.39M 降到 1.2K。</p>
+        <p><strong>搬数据用一维编号，计算用二维编号</strong>：⓪① 搬数据时 128 个线程按 tid 排成一排，<code>idx = tid + r·NT</code>，每轮搬 128 个连续的数（K 块 32 × 64 = 2048 个，每个线程搬 16 个）；②–⑤ 计算时才拆成 (ty, tx)。v1 里线程数等于行数（64），写成 <code>idx = t + r·BR</code>；v2 里两者不再相等，所以单独起名 NT。</p>
+        <p><strong>s 和 Ps</strong>：两者装的是同一块 P（③ 之后 s 已经是 exp(s − m_new)），区别是 s 在这个线程的寄存器里、只有自己的 16 格；Ps 在 shared 里、是 128 个线程拼起来的 64 × 32 整块。完整的 S 在任何地方都没有存过。</p>
+        <p><strong>为什么 Ps 非写不可</strong>：⑤ 算 o[37][c] 要 Σⱼ p[37][j]·v[j][c]，j 走遍 32 个 key，可第 37 行的 32 个 p 分在 8 个线程手里，每人 4 个，别人寄存器里的读不到。行最大值和行和不一样：它们只是每行 1 个汇总数，8 个线程用 shuffle 交换 3 次就够，不经过 shared。</p>
+        <div class="tablewrap"><table>
+          <thead><tr><th>要什么</th><th>在哪一步</th><th>每行需要</th><th>怎么拿</th></tr></thead>
+          <tbody>
+            <tr><td>行最大值、行和</td><td>③</td><td>1 个数</td><td>8 条相邻 lane 间 shuffle</td></tr>
+            <tr><td>每一个 p</td><td>⑤</td><td>32 个，一个都不能少</td><td>写进 Ps，同步后读整行</td></tr>
+          </tbody>
+        </table></div>
+        <p>这里的"整行"只是当前 K 块的 32 个 key，不是 S 的全部 N 列。不同 K 块之间仍然靠 online softmax 的 m、l 和 α 接起来，和 v1 一样。</p>
+        <p><strong>每一轮三次同步</strong>：规则都是 shared 里的东西写完才能读、读完才能再写。④ 之后的那次要等全部 128 个线程把各自 16 个 p（i、jj 循环走完）写进 Ps，整块 64 × 32 填满才放行；它管的是这一轮的 i、jj 循环，外层 k0 循环每一轮都经过一次。</p>
+<pre><code>① 搬 K、V        → __syncthreads()   Ks、Vs 搬完才能读
+②③④ 写 Ps       → __syncthreads()   Ps 写满才能读
+⑤ 读 Ps、Vs      → __syncthreads()   大家读完，下一轮才能覆盖 Ks、Vs、Ps</code></pre>
+        <p>如果少了 ④ 后那次：线程 (5, 5) 先进 ⑤，读第 37 行时 tx = 1、tx = 7 可能还没写完，读到的是上一轮留下的旧 p。错的位置每次运行都不一样，很难查。</p>
+        <div class="tablewrap"><table>
+          <thead><tr><th>东西</th><th>放在哪</th><th>新的 K 块来了</th></tr></thead>
+          <tbody>
+            <tr><td>Qs</td><td>shared</td><td><strong>不变</strong>，⓪ 搬一次，整个循环都用它</td></tr>
+            <tr><td>Ks、Vs</td><td>shared</td><td>覆盖：① 搬新的 32 个 key</td></tr>
+            <tr><td>s</td><td>寄存器</td><td>重新算：② 清零后用新的 Ks 算</td></tr>
+            <tr><td>Ps</td><td>shared</td><td>覆盖：④ 写入新的 p</td></tr>
+            <tr><td>m、l、o</td><td>寄存器</td><td><strong>修正</strong>：③ 乘 α，再加上新块的贡献</td></tr>
+          </tbody>
+        </table></div>
+<pre><code>第 i 行，每一轮：
+m_new   = max(m[i], 这块 32 个分数的最大值)           ← shuffle
+α       = exp(m[i] − m_new)
+l[i]    = l[i]·α + 这块 32 个 p 的和                  ← shuffle
+o[i][c] = o[i][c]·α + Σ_{j=0..31} Ps[行][j]·Vs[j][c]   ← ③ 乘 α，⑤ 加
+m[i]    = m_new
+最后一块处理完，⑥ 写回 O = o / l</code></pre>
+        <p>s 和 Ps 只是每一轮的临时草稿；从第一块一路带到最后一块的只有 m、l、o。</p>
+        </section>
+        <section class="sub" id="m16-g6"><h4 class="subt">实测：v2 对 v1</h4>
+        <p>Orin，GPU 1300 MHz。9 组形状全部 PASS，误差和 v1 一样。</p>
+        <div class="tablewrap"><table>
+          <thead><tr><th>形状</th><th class="num">朴素版</th><th class="num">FA v1</th><th class="num">FA v2</th><th class="num">v2 比 v1</th></tr></thead>
+          <tbody>
+            <tr><td>smolvla_prefix</td><td class="num">1.063 ms</td><td class="num">0.203 ms</td><td class="num">0.162 ms</td><td class="num win">快 25%</td></tr>
+            <tr><td>llm1k（d = 64）</td><td class="num">7.237 ms</td><td class="num">2.689 ms</td><td class="num">2.483 ms</td><td class="num">快 8%</td></tr>
+            <tr><td>llm2k_causal</td><td class="num">23.654 ms</td><td class="num">5.780 ms</td><td class="num">4.870 ms</td><td class="num win">快 19%</td></tr>
+            <tr><td>llm4k_d128</td><td class="num">74.227 ms</td><td class="num">84.184 ms</td><td class="num">38.082 ms</td><td class="num win">快 2.2 倍</td></tr>
+          </tbody>
+        </table></div>
+        <p>d = 128 从比朴素版还慢（0.88×）变成快约 1.9 倍。ptxas 报的每线程寄存器（实测）：</p>
+        <div class="tablewrap"><table>
+          <thead><tr><th>d</th><th class="num">v1</th><th class="num">v2</th><th class="num">v2 溢出</th></tr></thead>
+          <tbody>
+            <tr><td>32</td><td class="num">168</td><td class="num">96</td><td class="num">无</td></tr>
+            <tr><td>64</td><td class="num">245</td><td class="num">80</td><td class="num">无</td></tr>
+            <tr><td>128</td><td class="num">255，溢出 552 B</td><td class="num">128</td><td class="num">无</td></tr>
+          </tbody>
+        </table></div>
+        <p><strong>循环只部分展开</strong>：d 循环 <code>#pragma unroll 8</code>，j 循环 <code>#pragma unroll 4</code>，没有全部展开。这是针对 v1 在 d = 128 时全展开后代码 202 KB、一半时间等取指令的问题。</p>
+        <p><strong>d = 128 为什么快这么多</strong>：推测主要是寄存器不再溢出，加上代码变短、取指令压力变小。这是推断，要用 ncu 看 stall 分布和 occupancy 才能确认。</p>
+        <p><strong>d = 64 为什么只快约 10%</strong>：ncu 对比 llm1k（v1 2.71 ms，v2 2.42 ms）：</p>
+        <div class="tablewrap"><table>
+          <thead><tr><th>指标</th><th class="num">v1</th><th class="num">v2</th></tr></thead>
+          <tbody>
+            <tr><td>每个 SM 的 warp（实测）</td><td class="num">7.7（寄存器、shared 都限制在 4 个 block）</td><td class="num">11.4（shared 限制在 3 个 block）</td></tr>
+            <tr><td>Compute（调度器忙的比例）</td><td class="num">45.6%</td><td class="num win">66.4%</td></tr>
+            <tr><td>停顿：等 shared（mio + short_scoreboard）</td><td class="num">2.13</td><td class="num win">0.43</td></tr>
+            <tr><td>停顿：等显存（long_scoreboard）</td><td class="num">0.11</td><td class="num">0.69</td></tr>
+            <tr><td>读 shared 的 bank conflict</td><td class="num">7.35M</td><td class="num win">4.4K</td></tr>
+            <tr><td>FFMA warp 指令</td><td class="num">69.3M</td><td class="num">69.9M</td></tr>
+            <tr><td>LDS 指令 / 每条 FFMA 几条</td><td class="num">17.0M / 0.25</td><td class="num">29.4M / 0.42</td></tr>
+            <tr><td>FFMA 占已发指令（推算）</td><td class="num">约 67%</td><td class="num">约 52%</td></tr>
+          </tbody>
+        </table></div>
+        <p>v2 解决了"等 shared"，调度器忙的比例从 46% 涨到 66%；但读 shared 改成了一次读一个数（LDS.32），LDS 指令变成 1.7 倍，FFMA 在已发指令里的比例从 67% 掉到 52%，两边相抵。还剩两个问题：LDS 太多 → v3 用 float4；long_scoreboard 0.69 → v4 双缓冲。见第 5 章。</p>
+        </section>
+      </div>
+
+      <div class="blk ch" id="m16-ch-fa34"><h3><span class="chn">5</span>v3 float4 与 v4 双缓冲</h3>
+        <section class="sub" id="m16-v3"><h4 class="subt">v3：转置存放 + float4 读 shared</h4>
+        <ul class="plain">
+          <li><strong>① 改了什么</strong>：Q、K、P 在 shared 里转置存：<code>QsT[D][BR+4]</code>、<code>KsT[D][BC+4]</code>、<code>PsT[BC][BR+4]</code>，V 照旧是 <code>Vs[BC][D]</code>。线程从"跨步拿 4 行 / 4 个 key"改成拿<strong>连续</strong>的 4 行 <code>4ty..4ty+3</code>、4 个 key <code>4tx..4tx+3</code>，O 的列是 <code>32g + 4tx .. +3</code>（g = 0..D/32−1）。每次读 4 个数用 1 条 <code>LDS.128</code> 代替 4 条 <code>LDS.32</code>，写回 O 也用 float4。</li>
+          <li><strong>② 为什么</strong>：v2 的 ncu 显示等 shared 的停顿已经消掉（2.13 → 0.43），但读 shared 的指令从 17.0M 涨到 29.4M，FFMA 占已发指令的比例从约 67% 掉到约 52%：发射槽被 LDS 占了。float4 要 4 个数在内存里连续且 16 字节对齐，所以要转置：② 里一个 d 对应的 4 行 Q 在 <code>QsT[d][…]</code> 里挨在一起。<code>+4</code> 而不是 <code>+1</code>，是为了每行起点仍是 4 的倍数（float4 对齐），同时把转置写入时的行错开 bank。</li>
+          <li><strong>③ 数字</strong>：llm1k 2.44 → 2.26，llm2k_causal 4.84 → 4.28，llm4k_d128 38.1 → 36.8 ms；smolvla_prefix 0.161 → 0.170，略慢，原因没测。寄存器和 v2 一样（d = 32 / 64 / 128：96 / 80 / 128，不溢出）；d = 64 的 shared 43.5 KB，每 SM 仍是 3 个 block。LDS 条数和转置写入的 bank conflict 还没用 ncu 复核。</li>
+        </ul>
+        <p><strong>动画 · 一个线程拥有哪些格子、读 shared 要几条指令</strong>：拖 ty、tx 选线程，切换 v2（跨步）和 v3（连续）。左边是 S 块 64 × 32，右边是 O 块 64 × D（d = 64）。</p>
+<p class="sr-only">动画：FA2 的一个线程 (ty, tx) 在 64×32 的 S 块和 64×64 的 O 块里负责哪些格子。v2 跨步分配：行 ty+16i，key tx+8jj，O 列 tx+8c；v3 连续分配：行 4ty..4ty+3，key 4tx..4tx+3，O 列 32g+4tx..+3。下方统计每一步读 shared 的指令条数。</p>
+<div class="anim" id="anim-mp-root">
+<div style="display:flex;gap:14px;flex-wrap:wrap;margin-bottom:8px;align-items:center">
+<button id="anim-mp-m0">v2 跨步</button><button id="anim-mp-m1">v3 连续 + float4</button>
+<label>ty <input type="range" min="0" max="15" value="1" id="anim-mp-ty" style="width:110px"> <span id="anim-mp-tyo" style="font-family:var(--f-mono)">1</span></label>
+<label>tx <input type="range" min="0" max="7" value="2" id="anim-mp-tx" style="width:80px"> <span id="anim-mp-txo" style="font-family:var(--f-mono)">2</span></label>
+</div>
+<svg id="anim-mp-sv" viewBox="0 0 680 400" width="100%" role="img" aria-label="FA2 线程在 S 块和 O 块里负责的格子"></svg>
+<div id="anim-mp-res" style="font-size:14px;margin-top:4px;line-height:1.7"></div>
+</div>
+<script>
+(function(){
+const PFX='anim-mp-',$=i=>document.getElementById(PFX+i);
+const ns='http://www.w3.org/2000/svg',sv=$('sv');const BR=64,BC=32,D=64,ME='#D85A30';let mode=0;
+function el(t,a,x){const e=document.createElementNS(ns,t);for(const q in a)e.setAttribute(q,a[q]);if(x!==undefined)e.textContent=x;sv.appendChild(e);return e}
+function own(ty,tx){if(mode===0){return{r:[0,1,2,3].map(i=>ty+16*i),k:[0,1,2,3].map(j=>tx+8*j),c:[...Array(8).keys()].map(c=>tx+8*c)}}
+ const c=[];for(let g=0;g<D/32;g++)for(let e=0;e<4;e++)c.push(32*g+4*tx+e);return{r:[0,1,2,3].map(i=>4*ty+i),k:[0,1,2,3].map(j=>4*tx+j),c:c}}
+function draw(){sv.innerHTML='';const ty=+$('ty').value,tx=+$('tx').value;$('tyo').textContent=ty;$('txo').textContent=tx;
+ const tid=ty*8+tx,w=tid>>5,me=own(ty,tx);
+ const wr=new Set(),wk=new Set(),wc=new Set();for(let t=w*32;t<w*32+32;t++){const o=own(t>>3,t&7);o.r.forEach(x=>wr.add(x));}
+ const C=5,SX=40,OX=240+40,Y=40;
+ function grid(x,name,sub,cols){el('text',{x:x,y:Y-22,'font-size':12,'font-weight':600,fill:'var(--ink)'},name);el('text',{x:x,y:Y-8,'font-size':11,fill:'var(--muted)'},sub);
+  el('rect',{x:x,y:Y,width:cols*C,height:BR*C,fill:'var(--bg)',stroke:'var(--line)'});
+  [...wr].forEach(r=>el('rect',{x:x,y:Y+r*C,width:cols*C,height:C,fill:'var(--accent)',opacity:0.18}));}
+ grid(SX,'S 块  64 行 × 32 个 key','② 算 4 × 4 = 16 格',BC);grid(OX,'O 块  64 行 × 64 维','⑤ 算 4 × 8 = 32 格',D);
+ me.r.forEach(r=>{me.k.forEach(k=>el('rect',{x:SX+k*C,y:Y+r*C,width:C,height:C,fill:ME}));me.c.forEach(c=>el('rect',{x:OX+c*C,y:Y+r*C,width:C,height:C,fill:ME}))});
+ for(let r=0;r<=BR;r+=16)el('text',{x:SX-4,y:Y+r*C+4,'text-anchor':'end','font-size':10,fill:'var(--muted)'},r);
+ for(let k=0;k<=BC;k+=8)el('text',{x:SX+k*C,y:Y+BR*C+12,'text-anchor':'middle','font-size':10,fill:'var(--muted)'},k);
+ for(let c=0;c<=D;c+=16)el('text',{x:OX+c*C,y:Y+BR*C+12,'text-anchor':'middle','font-size':10,fill:'var(--muted)'},c);
+ el('rect',{x:SX,y:Y+BR*C+22,width:10,height:10,fill:ME});el('text',{x:SX+14,y:Y+BR*C+31,'font-size':11,fill:'var(--muted)'},'这个线程的格子');
+ el('rect',{x:SX+120,y:Y+BR*C+22,width:10,height:10,fill:'var(--accent)',opacity:0.25});el('text',{x:SX+134,y:Y+BR*C+31,'font-size':11,fill:'var(--muted)'},'同一个 warp（warp '+w+'）覆盖的行');
+ const v3=mode===1;
+ const t2=v3?['QsT[d][4ty..+3]：1 条 LDS.128','KsT[d][4tx..+3]：1 条 LDS.128','PsT[j][4ty..+3]：1 条 LDS.128','Vs[j][32g+4tx..+3]：'+(D/32)+' 条 LDS.128']:['Qs[ty+16i][d]：4 条 LDS.32','Ks[tx+8jj][d]：4 条 LDS.32','Ps[ty+16i][j]：4 条 LDS.32','Vs[j][tx+8c]：8 条 LDS.32'];
+ const a=v3?2:8,b=v3?1+D/32:12,col=v3?'var(--good)':'var(--amber)';
+ $('res').innerHTML='线程 tid = '+tid+'（ty = '+ty+'，tx = '+tx+'）。行 '+me.r.join('、')+'；key '+me.k.join('、')+'；O 的维 '+me.c.join('、')+'。'+
+  '<br><span style="font-family:var(--f-mono);font-size:13px">② 每个 d（16 次乘加）：'+t2[0]+'；'+t2[1]+'<br>⑤ 每个 j（32 次乘加）：'+t2[2]+'；'+t2[3]+'</span><br><strong style="color:'+col+'">② '+a+' 条 / 16 次乘加，⑤ '+b+' 条 / 32 次乘加</strong>'+
+  (v3?'<br>v3：4 行、4 个 key 都连续，转置存放后在 shared 里也连续，一条 float4 读完。格子数和 v2 一样，变的只是"哪 4 个"。':'<br>v2：跨步分配是为了让同一 warp 的线程读相邻地址、不冲突；代价是自己的 4 个数在内存里不连续，只能一个一个读。');
+ ['m0','m1'].forEach((id,k)=>{$(id).style.borderColor=mode===k?'var(--accent)':'';$(id).style.color=mode===k?'var(--accent)':''})}
+$('m0').onclick=()=>{mode=0;draw()};$('m1').onclick=()=>{mode=1;draw()};$('ty').oninput=draw;$('tx').oninput=draw;draw();
+})();
+</script>
+        </section>
+        <section class="sub" id="m16-v4"><h4 class="subt">v4 / v4r：K/V 双缓冲</h4>
+        <ul class="plain">
+          <li><strong>① 改了什么</strong>：两种做法都在算当前 K/V 块时，提前把下一块从显存取出来。
+            <br><strong>v4</strong>：用 <code>cp.async</code> 把下一块直接拷进第二份 shared buffer，两份轮流用。
+            <br><strong>v4r</strong>：shared 仍是一份；进入计算前先把下一块读进寄存器，算完当前块、同步之后再写进 shared。</li>
+          <li><strong>② 为什么</strong>：v2 的 ncu 里 long_scoreboard（等显存）从 v1 的 0.11 涨到 0.69：每一轮都要先等 K/V 从显存搬进来才能算，"搬 → 算 → 搬 → 算"是串行的。双缓冲省的是<strong>等待时间</strong>，搬运量不变。两种做法的代价不同：
+            <br>v4 多一份 K/V，shared 变大：d = 64 是 60 KB，每 SM 从 3 个 block 降到 2 个；d = 128 是 110 KB，每 SM 只剩 1 个 block（4 个 warp，按 shared 推算，没用 ncu 测）。
+            <br>v4r 的 shared 和 v3 一样，代价在寄存器：d = 32 / 64 / 128 用 128 / 167 / 255 个，不溢出，每 SM 的 block 数不变。</li>
+          <li><strong>③ 数字</strong>（v3 → v4 → v4r，ms）：
+            <br>smolvla_prefix 0.170 → 0.131 → 0.131；llm1k 2.26 → 1.97 → <strong>1.84</strong>（2.34 TFLOPS）；
+            <br>llm2k_causal 4.28 → 4.21 → 3.95；llm4k_d128 36.8 → <strong>46.4</strong>（变慢）→ 31.8。
+            <br>v4r 在所有形状上最快；v4 在 d = 128 上因为每 SM 只剩 1 个 block 反而变慢。</li>
+        </ul>
+        <p><strong>动画 · 一个 block 的时间线</strong>：切换三种写法，看"搬"和"算"是串行还是重叠。格子长度是示意，不是实测比例。</p>
+<p class="sr-only">动画：一个 block 处理 4 个 K/V 块的时间线。v3 单份 shared：读显存、写 shared、同步、计算依次串行。v4 用 cp.async 把下一块拷进第二份 shared，与当前块的计算重叠。v4r 在计算前发出下一块的全局读取到寄存器，计算结束后写进 shared。</p>
+<div class="anim" id="anim-tl-root">
+<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px;align-items:center">
+<button id="anim-tl-m0">v3 单份</button><button id="anim-tl-m1">v4 cp.async 两份 shared</button><button id="anim-tl-m2">v4r 先读进寄存器</button>
+<span style="flex:1"></span><button id="anim-tl-pl">播放</button>
+</div>
+<svg id="anim-tl-sv" viewBox="0 0 680 230" width="100%" role="img" aria-label="双缓冲时间线"></svg>
+<div id="anim-tl-res" style="font-size:14px;margin-top:4px;line-height:1.7"></div>
+</div>
+<script>
+(function(){
+const PFX='anim-tl-',$=i=>document.getElementById(PFX+i);
+const ns='http://www.w3.org/2000/svg',sv=$('sv');let mode=0,tnow=1e9,tm=null;
+const L=7,ST=1.5,F=8,K=4;
+function el(t,a,x){const e=document.createElementNS(ns,t);for(const q in a)e.setAttribute(q,a[q]);if(x!==undefined)e.textContent=x;sv.appendChild(e);return e}
+function plan(){const A=[],B=[];let t=0;
+ if(mode===0){for(let k=0;k<K;k++){A.push({s:t,d:L,t:'读显存 '+k,c:'var(--amber-soft)',r:0});A.push({s:t+L,d:ST,t:'',c:'var(--accent)',r:0});t+=L+ST;B.push({s:t,d:F,t:'算 '+k,c:'var(--good-soft)',r:1});t+=F}}
+ else if(mode===1){A.push({s:0,d:L,t:'cp.async 0',c:'var(--amber-soft)',r:0});t=L;
+  for(let k=0;k<K;k++){if(k<K-1)A.push({s:t,d:L,t:'cp.async '+(k+1)+' → buf '+((k+1)%2),c:'var(--amber-soft)',r:0});B.push({s:t,d:F,t:'算 '+k+'（buf '+(k%2)+'）',c:'var(--good-soft)',r:1});t+=Math.max(F,k<K-1?L:0)}}
+ else{A.push({s:0,d:L,t:'读显存 0',c:'var(--amber-soft)',r:0});A.push({s:L,d:ST,t:'',c:'var(--accent)',r:0});t=L+ST;
+  for(let k=0;k<K;k++){if(k<K-1)A.push({s:t,d:L,t:'预读 '+(k+1),c:'var(--amber-soft)',r:0});B.push({s:t,d:F,t:'算 '+k,c:'var(--good-soft)',r:1});t+=Math.max(F,k<K-1?L:0);if(k<K-1){A.push({s:t,d:ST,t:'',c:'var(--accent)',r:0});t+=ST}}}
+ return{bars:A.concat(B),T:t}}
+function draw(){sv.innerHTML='';const p=plan(),X0=96,U=(660-X0)/68;
+ el('text',{x:4,y:62,'font-size':12,fill:'var(--muted)'},'显存 → shared');el('text',{x:4,y:122,'font-size':12,fill:'var(--muted)'},'计算 ②–⑤');
+ p.bars.forEach(b=>{const y=b.r===0?44:104,vis=b.s<tnow;if(!vis)return;const w=Math.min(b.d,tnow-b.s)*U;
+  el('rect',{x:X0+b.s*U,y:y,width:Math.max(w,1),height:30,rx:4,fill:b.c,stroke:'var(--line)','stroke-width':0.6});
+  if(b.t&&w>40)el('text',{x:X0+b.s*U+6,y:y+19,'font-size':11,fill:'var(--ink)'},b.t)});
+ const end=X0+p.T*U;el('line',{x1:end,y1:34,x2:end,y2:146,stroke:'var(--muted)','stroke-dasharray':'3 3'});
+ el('text',{x:Math.min(end,600),y:168,'text-anchor':'middle','font-size':12,'font-weight':600,fill:'var(--ink)'},'总时长 '+p.T.toFixed(0));
+ el('rect',{x:X0,y:190,width:12,height:12,fill:'var(--accent)'});el('text',{x:X0+16,y:200,'font-size':11,fill:'var(--muted)'},'写 shared + 同步');
+ el('rect',{x:X0+150,y:190,width:12,height:12,fill:'var(--amber-soft)',stroke:'var(--line)'});el('text',{x:X0+166,y:200,'font-size':11,fill:'var(--muted)'},'等显存');
+ el('rect',{x:X0+250,y:190,width:12,height:12,fill:'var(--good-soft)',stroke:'var(--line)'});el('text',{x:X0+266,y:200,'font-size':11,fill:'var(--muted)'},'FFMA / exp / shuffle');
+ const M=['<strong>v3</strong>：每块都要先等显存，计算单元空着。v2 的 ncu 里 long_scoreboard 0.69 就是这段等待。',
+  '<strong>v4</strong>：算第 k 块时，cp.async 已经在把第 k+1 块拷进另一份 shared，不经过寄存器。代价是 shared 翻倍：d = 64 每 SM 3 → 2 个 block，d = 128 只剩 1 个，warp 太少，d = 128 反而变慢（36.8 → 46.4 ms）。',
+  '<strong>v4r</strong>：算第 k 块之前先发出第 k+1 块的全局读取，结果落在寄存器里；算完、同步之后再写进同一份 shared。shared 不变、每 SM 的 block 不变，只多用寄存器（d = 64：80 → 167）。所有形状最快。'];
+ $('res').innerHTML=M[mode];
+ ['m0','m1','m2'].forEach((id,k)=>{$(id).style.borderColor=mode===k?'var(--accent)':'';$(id).style.color=mode===k?'var(--accent)':''})}
+function stop(){clearInterval(tm);tm=null}
+['m0','m1','m2'].forEach((id,k)=>$(id).onclick=()=>{stop();mode=k;tnow=1e9;draw()});
+$('pl').onclick=()=>{stop();tnow=0;draw();tm=setInterval(()=>{tnow+=0.5;draw();if(tnow>plan().T)stop()},40)};
+draw();
+})();
+</script>
+        </section>
+        <section class="sub" id="m16-end"><h4 class="subt">收尾：FP32 为什么停在 44%</h4>
+        <ul class="plain">
+          <li><strong>① 现状</strong>：v4r 在 llm1k 上 2.34 TFLOPS，是 Orin FP32 峰值（约 5.3 TFLOPS）的 44%。</li>
+          <li><strong>② 为什么不再往下抠</strong>：GEMM 里几乎每条指令都是 FFMA；attention 每个 K 块还要做 softmax：求行 max、行和要 shuffle，要算 exp，causal 要 mask，每轮要同步、写 Ps。v2 的 ncu 里 FFMA 只占已发指令的约 52%。这些指令在 FP32 上省不掉，所以离峰值的距离大部分不是"写得不好"，而是算法本身的指令构成。</li>
+          <li><strong>③ 下一步</strong>：要大幅提升，得把两个小 GEMM 换成 Tensor Core（<code>mma</code>，FP16 输入、FP32 累加），让矩阵乘的部分快一个量级，softmax 那部分留在 CUDA core 上。这一步留作以后。</li>
+        </ul>
+        <div class="note good"><strong>整条线的规律</strong>：每一版都先用 ncu 找最大的停顿，再改。v1 等 shared → v2 寄存器分块；v2 LDS 指令太多 → v3 float4；v2/v3 等显存 → v4r 双缓冲。和 GEMM 的 ③→⑦ 是同一条路。</div>
+        </section>
+      </div>
+      <div class="blk ch" id="m16-ch2"><h3><span class="chn">6</span>FlashAttention 演进</h3>
         <section class="sub" id="m16-s2"><h4 class="subt">FA1：分块 + online softmax</h4>
         <p>把 Q、K、V 切成小块搬进 shared memory，在片上算完 S 的一小块、softmax、乘 V，只把 O 写回。难点是 softmax 要整行的最大值和总和，分块时只看得到一部分——用模块 14 的 online softmax 维护 m（目前最大值）、l（目前指数和）、acc（目前的加权和），新块来了最大值变大就把旧结果按 e^(m_old − m_new) 缩小。结果和一次性计算<strong>完全一样</strong>（标题里的 Exact）。</p>
 <pre><code>一行分数 [1, 3 | 2, 5]，对应 v = [10, 20 | 30, 40]，分两块
@@ -79,7 +817,7 @@ Orin FP32：2048 个 CUDA Core × 2 × 1.3 GHz ≈ 5.3 TFLOPS（手写 GEMM 2895
         </section>
       </div>
 
-      <div class="blk ch" id="m16-ch3"><h3><span class="chn">3</span>接口</h3>
+      <div class="blk ch" id="m16-ch3"><h3><span class="chn">7</span>接口</h3>
         <section class="sub" id="m16-lse"><h4 class="subt">LSE 接口</h4>
         <p><strong>问题</strong>：一行 attention 被拆成几段分别算（split-KV、FlashDecoding，或者 KV cache 切到多张 GPU 上），每段只看到自己那部分 key，各自得到一个局部输出。怎么把几段合成正确结果？答案就是 online softmax 的合并公式：每段除了输出 O_i，还要交出自己的 m_i（最大值）和 l_i（指数和），通常合成一个数 <code>LSE_i = m_i + log l_i</code>。</p>
         <p>合并时 <code>LSE = log Σ exp(LSE_i)</code>，<code>O = Σ exp(LSE_i − LSE) · O_i</code>——和模块 14 里两组 (m, d) 合并、FlashDecoding 跨 SM 合并是同一个式子，只是从"跨 block"变成了"跨 GPU"。</p>
@@ -89,7 +827,7 @@ Orin FP32：2048 个 CUDA Core × 2 × 1.3 GHz ≈ 5.3 TFLOPS（手写 GEMM 2895
         </section>
       </div>
 
-      <div class="blk ch" id="m16-ch4"><h3><span class="chn">4</span>复习</h3>
+      <div class="blk ch" id="m16-ch4"><h3><span class="chn">8</span>复习</h3>
         <section class="sub iv" id="m16-iv"><h4 class="subt">面试要求</h4>
         <p>attention 是推理优化面试里几乎必考的一题，常和 softmax、GEMM 一起问。</p>
         <h4>必须会</h4>
@@ -97,11 +835,15 @@ Orin FP32：2048 个 CUDA Core × 2 × 1.3 GHz ≈ 5.3 TFLOPS（手写 GEMM 2895
           <li>标准 attention 三步的形状、FLOPs 和中间矩阵的显存；为什么朴素实现受带宽限制（用 roofline 算给面试官看）。</li>
           <li>FlashAttention 的核心：分块 + online softmax + 融合，N×N 不写 HBM；能手算两块的 m、l、acc 更新。</li>
           <li>KV cache 和 FlashAttention 各省的是什么；decode 为什么受带宽限制。</li>
+          <li>手写朴素 attention：QKᵀ 怎么不转置 K 直接读（B[k][j] = K[j][k]）、多头循环和 GQA 的 K/V 头映射、causal mask 怎么写；能说出自己朴素版的时间分布（QKᵀ 占 50～74%）。</li>
+          <li>手写 FlashAttention v1：grid / block / 线程怎么分（一个线程一行、一次 launch 所有头）、K/V 块怎么合并地搬进 shared、每轮为什么两次同步、causal 怎么整块跳过；能说出 v1 对朴素版的加速和 d = 128 变慢的原因。</li>
+          <li>用 ncu 定位 kernel 瓶颈：occupancy 怎么由 shared 和寄存器算出来、stall 原因怎么读（no_instruction / short_scoreboard / long_scoreboard / barrier）；能讲出 v1 在 d = 64 卡在读 shared、d = 128 卡在取指令，以及证据。</li>
         </ul>
         <h4>应该会</h4>
         <ul class="plain">
           <li>FA2 相对 FA1 的三项改动，以及各自消掉了哪种浪费。</li>
           <li>FA2 的 block / warp / 线程分工；mma 片段怎么分到线程、行内归约为什么只在 4 个线程间做。</li>
+          <li>手写 FA2（FP32 版）的寄存器分块：为什么把每一轮看成两个小 GEMM、每读 1 个数能做 T/2 次乘加、同一行的线程为什么落在相邻 lane、P 为什么要经 shared 交换；能说出 v2 对 v1 的实测（d = 128 快 2.2 倍、d = 64 只快约 8%），以及哪些原因已确认、哪些还要 ncu 验证。</li>
           <li>FlashDecoding 为什么要沿 KV 长度切、怎么合并（和 online softmax 合并公式相同）。</li>
           <li>FLOP / FLOPS、峰值怎么算、一次 FMA 为什么算 2 FLOP。</li>
         </ul>
@@ -117,6 +859,12 @@ Orin FP32：2048 个 CUDA Core × 2 × 1.3 GHz ≈ 5.3 TFLOPS（手写 GEMM 2895
 
 
       <div class="selftest"><h3>自测</h3><ul class="plain">
+        <li>用 4×4 的例子手算 S、P、O 的第 0 行。点乘和逐位相乘有什么区别？一个矩阵乘有哪三种看法，分别对应哪种 kernel 写法？</li>
+        <li>gemm_nt 里搬 Bs 的行号为什么用 blockIdx.x？为什么"按 lanei 放、按 lanej 取"？越界线程为什么不能提前 return？</li>
+        <li><code>Bs[lanej][m]</code> 在 16×16 的 tile 上是几路 bank conflict？怎么消？</li>
+        <li>GQA 下 Q 头 h 用哪个 K/V 头？为什么减少的是 K/V 头而不是 Q 头？</li>
+        <li>朴素版里为什么 QKᵀ 比 softmax 还慢？llm1k 的 P·V 为什么只用了约 1/4 的 GPU？</li>
+        <li>causal 时 online softmax 为什么会出 NaN？warp 版为什么没有这个问题？</li>
         <li>QKᵀ 是矩阵乘，为什么单独做时受带宽限制，而 4096³ 的 GEMM 受算力限制？算出两者的算术强度。</li>
         <li>N = 4096、d = 64、一个头，朴素 attention 的计算下限和搬运下限各是多少？为什么融合后瓶颈变成计算？</li>
         <li>用 [1, 3 | 2, 5]、v = [10, 20 | 30, 40] 手算 online 更新，FA1 和 FA2 的做法各除了几次？</li>
@@ -127,6 +875,28 @@ Orin FP32：2048 个 CUDA Core × 2 × 1.3 GHz ≈ 5.3 TFLOPS（手写 GEMM 2895
         <li>KV cache 放在哪？它和 FlashAttention 省的东西有什么不同？decode 阶段该怎么优化？</li>
         <li>SDPA 什么时候会用上 Flash 后端？decode 时为什么不能用 <code>is_causal=True</code>？</li>
         <li>FlashDecoding 的合并公式和 online softmax 是什么关系？</li>
+        <li>FA v1 的 grid 为什么是 (⌈N/BR⌉, B·Hq)？smolvla_prefix 一共几个 block？Q 头 4 读哪个 K/V 头？</li>
+        <li>BC = 32、D = 128、BR = 64 时，每个线程搬 K 块要搬几次？写出第 r 次搬的下标。</li>
+        <li>去掉循环末尾的 <code>__syncthreads()</code> 会出什么错？为什么这种错不一定每次出现？</li>
+        <li>用 s = [1, 3]、v = [10, 20] 手算两块的 m、l、o 和最后的 O。为什么 m 中途变大不影响结果？</li>
+        <li>FA v1 在 d = 128 上为什么比朴素版还慢？哪些数字是 ptxas 实测的，哪些是推断，要用 ncu 看哪三个指标确认？</li>
+        <li>llm2k_causal 为什么只比 llm1k 慢约 4 倍而不是约 2 倍？写出整块跳过的循环上界，算出 N = 2048 时剩下多少块。</li>
+        <li>一个线程负责一行时，读 <code>Qs[t*D+d]</code> 按地址是几路 bank conflict？ncu 实测多出多少访问？为什么差这么多？写回 O 为什么不合并？</li>
+        <li>causal 跳块为什么改 k0 循环、不改搬运的 r 循环？◩ 块由哪段代码处理？为什么所有线程都能走到每个 <code>__syncthreads()</code>？</li>
+        <li>llm2k_causal 跳块后实测 5.83 ms，估算 5.4 ms，差在哪（推测）？</li>
+        <li>d = 128 时每个 SM 4 个 warp 是怎么算出来的？为什么把 BR 调大调小都不能让 warp 变多？</li>
+        <li>Compute 22.5% 怎么和"每 4.46 个周期发一条指令"对上？什么叫延迟隐藏，除了 warp 多还有哪两种办法？</li>
+        <li>d = 128 最大的停顿是什么？证据是哪两组数字？寄存器溢出了 2.3 GB 为什么不是主因？</li>
+        <li>d = 64 为什么卡在读 shared？和 gemm_tiled → gemm_reg 是什么关系？</li>
+        <li>小块边长为 T 时，每读 1 个数能做几次乘加？T 为什么不取 16？</li>
+        <li>FA2 分工下线程 (ty = 2, tx = 5) 在 S 和 O 里各负责哪些行列？同一行的 8 个线程为什么正好是相邻的 8 条 lane？求行最大值要 shuffle 几次？</li>
+        <li>RD 为什么是 D / TX 而不是 D·TX / BR？举一组参数说明后者错在哪。TX 和 RN 各是什么意思？</li>
+        <li>线程 (ty = 5, tx = 5) 在 ② 从 Ks 读哪些数、在 ⑤ 从 Vs 读哪些数？各读几个？为什么 RN 和 RD 从不相乘？</li>
+        <li>② 里 i 和 jj 为什么要走遍 16 种组合？BC 改成 64 时 s 是几乘几？</li>
+        <li>blockIdx.x = 2、第 4 个 K 块时，s[2][1] 对应哪个 query、哪个 key？为什么判断 causal 要用全局编号？</li>
+        <li>跨步分配和连续分配格子数一样，为什么选跨步？行最大值为什么用 shuffle，P 为什么要写进 Ps？</li>
+        <li>每一轮三次 __syncthreads 各在保护什么？新的 K 块来了，Qs、Ks、s、Ps、m、l、o 各怎么处理？</li>
+        <li>v2 在 d = 128 快 2.2 倍、d = 64 只快 8%：寄存器从多少降到多少？哪部分原因是推测，要看 ncu 的哪些指标？</li>
         <li>LSE 是什么？为什么分段算 attention（split-KV、跨 GPU 的 context parallel）时 kernel 要把它返回出来？写出用 LSE 合并两段输出的公式。</li>
       </ul>
       <h3>面试高频问题</h3><ul class="plain">
