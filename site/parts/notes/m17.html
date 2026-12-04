@@ -1,0 +1,126 @@
+<article class="mod" id="m17" hidden>
+      <div class="eyebrow">模块 17</div>
+      <h2>数值不确定性：同一个种子，为什么结果不同</h2>
+      <p class="why"><strong>解决什么问题</strong>：代码、参数、软件版本和随机种子全部对齐，换一块 GPU，强化学习训练的最终成功率却可能从 0.75 左右变成 0.45 左右。这一模块从浮点加法讲起，说明种子能固定什么、固定不了什么，误差怎样在强化学习里一步步放大，以及推理侧"确定性计算"在做什么。例子来自 VAGEN（Qwen2.5-VL-3B，多回合推箱子任务）的复现实验。</p>
+
+      <div class="blk ch" id="m17-ch1"><h3><span class="chn">1</span>误差从哪来</h3>
+        <section class="sub" id="m17-seed"><h4 class="subt">种子管什么</h4>
+        <p><strong>能固定的</strong>：随机种子决定伪随机数序列，所以训练关卡的顺序、采样时抽到的随机数（比如这一次抽到 0.37）都一样。复现实验里第 1 步的熵 0.8439、训练得分 0.1382 和原作者的三次运行完全相同，说明这一部分确实对齐了。</p>
+        <p><strong>固定不了的</strong>：GPU 上浮点运算的结果。同样在第 1 步，梯度范数是 2.006，原作者是 1.973。输入和随机数都一样，差别只能来自计算本身。</p>
+        </section>
+        <section class="sub" id="m17-assoc"><h4 class="subt">浮点加法不满足结合律</h4>
+        <p>浮点数每做一次加法都会舍入，所以 <code>(a+b)+c</code> 和 <code>a+(b+c)</code> 可能在最后几位不同。GPU 求一个大和（矩阵乘的累加、reduce、softmax 的分母）时，会把几千个数拆给很多线程并行加，再把部分和合起来。拆法和合并顺序一变，结果的末几位就变。</p>
+        <p>决定加法顺序的因素有：</p>
+        <ul class="plain">
+          <li><strong>GPU 型号</strong>：A100 和 H100 上 cuBLAS、flash-attn 选的 kernel 和分块不同，累加顺序也不同。</li>
+          <li><strong>库的版本和编译方式</strong>：cuBLAS、NCCL（多卡 all-reduce 的求和顺序）、flash-attn 的版本或编译选项。</li>
+          <li><strong>batch 大小和并行切分</strong>：同一个请求和不同数量的请求拼在一起时，kernel 可能换一种分块，于是同一行的结果也会变。</li>
+          <li><strong>atomicAdd</strong>：多个线程往同一地址原子累加，到达顺序每次都不一样，所以同一张卡上跑两次也可能不同。</li>
+        </ul>
+        <p>这和模块 11、14 里写 reduce、online softmax 时的分块是同一件事：分块方式就是加法顺序。</p>
+        </section>
+        <section class="sub" id="m17-sample"><h4 class="subt">小误差怎样变成不同的词</h4>
+        <p>采样时，模型给下一个词一个分布，再用随机数去落点。假设 "Right" 的累积概率是 0.37000，抽到的随机数正好是 0.37。若 logits 末位的误差让这个累积概率变成 0.36999，落点就从 "Right" 变成 "Up"。</p>
+        <p>这种情况很少发生，但一次训练要生成成千上万个词，总会碰上几次。一个词不同，这一局后面的状态就不同，输赢也可能不同。</p>
+        </section>
+      </div>
+
+      <div class="blk ch" id="m17-ch2"><h3><span class="chn">2</span>强化学习里的放大</h3>
+        <section class="sub" id="m17-loop"><h4 class="subt">自己生成训练数据</h4>
+        <p>监督学习的训练数据是固定的，两次运行的小差别不会改变下一批看到的题。强化学习不一样，数据是模型自己玩出来的：</p>
+<pre><code>循环：
+  用当前模型玩一批（例如 128 局）   ← rollout，推理
+  按输赢算优势，更新参数             ← 训练
+  用更新后的模型再玩下一批</code></pre>
+        <p>第 1 步一局从输变成赢，这一批赢局从 19 变 20，更新方向就略有不同；下一批由不同的模型生成，数据又不同。差别每一步都成为下一步的输入，不断叠加。</p>
+        </section>
+        <section class="sub" id="m17-fork"><h4 class="subt">岔路口：两种打法</h4>
+        <p>光放大还不足以解释 0.75 和 0.45 的差距。更关键的是，训练早期有两条会自我强化的路：</p>
+        <ul class="plain">
+          <li><strong>收敛的路</strong>：回答短、动作果断。赢了几局后模型更多这样写，赢得更多。熵很快降到 0.1 左右，成功率稳步上升。</li>
+          <li><strong>发散的路</strong>：回答长、犹豫。赢局里的写法各不相同，更新信号互相抵消；长回答更容易写错格式，奖励更乱。熵停在 0.4 以上，最后要么输出乱掉，要么卡在一个模板上。</li>
+        </ul>
+        <p>可以想成山脊上的球：前几十步还在山脊上，一点点数值差就决定滚向哪边，滚下去以后就回不来。数据里也是这样：前 20 步和原作者几乎一样，第 40 步左右开始分开。</p>
+        </section>
+        <section class="sub" id="m17-data"><h4 class="subt">复现数据</h4>
+        <p>同一份代码、参数和种子（42），原作者的三次 A100 运行之间也会分开：前 20 步逐项相同，之后最高验证成功率在 0.72～0.79 之间，其中一次后期出现格式崩坏。</p>
+        <div class="tablewrap"><table>
+          <thead><tr><th>步数</th><th class="num">原作者 熵</th><th class="num">A100 复现 熵</th><th class="num">H100 熵</th><th class="num">原作者 成功率（3 次平均）</th><th class="num">A100 复现 成功率</th><th class="num">H100 成功率</th></tr></thead>
+          <tbody>
+            <tr><td>40</td><td class="num">0.29</td><td class="num">0.46</td><td class="num">—</td><td class="num">0.25</td><td class="num">0.22</td><td class="num">0.16</td></tr>
+            <tr><td>80</td><td class="num">0.06–0.13</td><td class="num">0.25</td><td class="num">0.45</td><td class="num">0.54</td><td class="num">0.18</td><td class="num">0.36</td></tr>
+            <tr><td>120</td><td class="num">约 0.05</td><td class="num">0.15</td><td class="num">1.45</td><td class="num">0.59</td><td class="num">0.41</td><td class="num">0.38</td></tr>
+            <tr><td>160</td><td class="num">约 0.03</td><td class="num">0.11</td><td class="num">1.49</td><td class="num">0.62</td><td class="num">0.47</td><td class="num">0.45</td></tr>
+            <tr><td>180</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">0.49</td><td class="num">0.43</td></tr>
+          </tbody>
+        </table></div>
+        <p class="small muted">成功率是验证集成功率。H100 一列是用原作者软件版本的那一次运行。A100 复现的数据是训练进行到约第 190 步时的中间结果，最终成功率还没有出来。</p>
+        <p><strong>能说的</strong>：H100 上两次运行（两种软件版本）最高都停在 0.445 左右，熵降不下去；A100 这次熵在下降，第 180 步 0.492，已经超过 H100 的最高值，但比原作者慢 60～80 步。</p>
+        <p><strong>还不能说的</strong>：每种卡只跑了一两次，"H100 就是学不好"还不能和运气区分开。要下结论，需要每种卡多个种子。推测：差别可能来自推理引擎（生成回答）和训练部分（算梯度）之间的数值不一致程度随硬件不同（未验证）。</p>
+        <p><strong>一个可能的早期信号</strong>：第 60～80 步的熵，原作者和这次 A100 在 0.25 以下，失败的 H100 在 0.45 以上。若多次实验都成立，前两小时就能判断这次训练会不会成功（未验证）。</p>
+        </section>
+      </div>
+
+      <div class="blk ch" id="m17-ch3"><h3><span class="chn">3</span>确定性计算</h3>
+        <section class="sub" id="m17-related"><h4 class="subt">已有工作</h4>
+        <div class="tablewrap"><table>
+          <thead><tr><th>工作</th><th>研究了什么</th><th>和上面的问题的关系</th></tr></thead>
+          <tbody>
+            <tr><td>Deterministic Implementations for Reproducibility in Deep RL（2018）</td><td>经典深度强化学习，GPU 架构和库版本不同，学习曲线就不同</td><td>最接近的先例，但是小网络和游戏</td></tr>
+            <tr><td>Give Me FP32 or Give Me Death?（2025）</td><td>GPU 型号、数量、batch 大小不同，推理时早期 token 的差异会改变整条推理链和准确率</td><td>只看推理</td></tr>
+            <tr><td>A Sober Look at Progress in LM Reasoning</td><td>数学推理的评测结果对种子、硬件、软件配置很敏感</td><td>只看评测</td></tr>
+            <tr><td>Defeating Nondeterminism in LLM Inference（Thinking Machines）</td><td>推理不确定性主要来自 batch 大小变化；用 batch 不变的 kernel 实现逐位一致，从而做到真正 on-policy 的强化学习</td><td>给出机制和修复办法</td></tr>
+            <tr><td>Deterministic Inference across TP sizes</td><td>强化学习里生成和算梯度的数值不一致会让训练变差甚至崩掉；做了跨 TP 大小逐位一致的计算</td><td>同上，没比较不同硬件的最终训练结果</td></tr>
+            <tr><td>RAGEN</td><td>多回合智能体强化学习里奖励差异消失、梯度突然变大、最后塌缩（"Echo Trap"）</td><td>描述了不稳定，但没比较硬件</td></tr>
+          </tbody>
+        </table></div>
+        <p class="small muted">表里的结论是检索后的概括，没有逐篇细读原文核对。</p>
+        </section>
+        <section class="sub" id="m17-batchinv"><h4 class="subt">batch 不变的 kernel</h4>
+        <p><strong>问题</strong>：推理服务把不同数量的请求拼成一个 batch。batch 大小一变，矩阵乘、RMSNorm、attention 的 kernel 可能换一种分块，同一个请求的那一行累加顺序就变了，所以同一个问题的回答会不同。</p>
+        <p><strong>做法</strong>：让每一行的归约顺序和 batch 大小无关。例如 RMSNorm、softmax 一行只交给一个 block 算，不因为 batch 小就把一行拆给多个 block（split-K、split-KV 也要固定切分大小，而不是按 batch 调整切分数）。代价是小 batch 时并行度不够，速度会慢一些。</p>
+        <p><strong>和强化学习的关系</strong>：如果生成回答（推理引擎）和算梯度（训练框架）的 logits 逐位一致，"采样时的模型"就真的等于"更新时的模型"，算法假设的 on-policy 才成立。用它可以检验上面的推测：开启后 H100 若也能学好，差别的来源就清楚了（未做）。</p>
+        </section>
+      </div>
+
+      <div class="blk ch" id="m17-ch4"><h3><span class="chn">4</span>复习</h3>
+        <section class="sub" id="m17-pit"><h4 class="subt">易错</h4>
+        <ul class="plain">
+          <li>易错："种子一样，结果就应该一样。"种子只固定随机数，不固定浮点累加顺序。</li>
+          <li>易错：第 1 步指标完全一致就说明计算一致。得分、熵这些统计量可能相同，梯度范数已经不同（2.006 vs 1.973）。</li>
+          <li>易错：每个条件只跑一次就比较"A 比 B 好"。在这种敏感的训练里，单次差别可能完全来自随机性。</li>
+        </ul>
+        </section>
+        <section class="sub iv" id="m17-iv"><h4 class="subt">面试要求</h4>
+        <h4>必须会</h4>
+        <ul class="plain">
+          <li>为什么浮点加法不满足结合律，GPU 并行归约为什么会让结果的末几位变化。</li>
+          <li>LLM 推理结果不确定的来源：batch 大小变化导致 kernel 分块不同、atomicAdd、不同 GPU 和库版本。</li>
+        </ul>
+        <h4>应该会</h4>
+        <ul class="plain">
+          <li>batch 不变的 kernel 怎么做（固定每行的归约方式和切分大小），代价是什么。</li>
+          <li>强化学习里 rollout 引擎和训练引擎数值不一致为什么会影响训练（off-policy 偏差）。</li>
+        </ul>
+        <h4>加分</h4>
+        <ul class="plain">
+          <li>PyTorch 的确定性开关（<code>torch.use_deterministic_algorithms</code>、cuBLAS workspace 设置）能管到哪里，管不到跨 GPU 型号的差异。</li>
+        </ul>
+        <p class="small muted">三档的含义见<a href="#notes-interview">复习笔记顶部说明</a>。</p>
+        </section>
+      </div>
+
+      <div class="selftest"><h3>自测</h3><ul class="plain">
+        <li>种子能固定哪些东西？举一个它固定不了、却会改变输出的例子。</li>
+        <li>用 (a+b)+c 和 a+(b+c) 解释：为什么同一个 reduce kernel 换一种分块，结果末位会变？</li>
+        <li>logits 末位的差别怎样变成一个不同的词？为什么一次训练里总会碰上？</li>
+        <li>为什么同样的数值误差，在监督学习里影响小、在强化学习里会被放大？</li>
+        <li>"岔路口"指什么？熵在两条路上分别怎么变化？</li>
+        <li>H100 两次都停在 0.445，能不能说明是硬件导致的？还缺什么实验？</li>
+        <li>batch 不变的 RMSNorm 应该怎样分配线程？为什么小 batch 时会变慢？</li>
+      </ul>
+      <h3>面试高频问题</h3><ul class="plain">
+        <li>同一个 prompt、temperature=0，LLM 服务为什么还会给出不同回答？</li>
+        <li>怎么让推理结果逐位可复现？代价是什么？</li>
+      </ul></div>
+    </article>

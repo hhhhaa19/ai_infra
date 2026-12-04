@@ -439,6 +439,179 @@ tnow=56;draw();
         </ol>
         <p class="small muted">还没做：选 FP32 节点的脚本是临时的，还没做成可复用的构建脚本。</p>
         </section>
+        <section class="sub" id="m10-runtime"><h4 class="subt">C++ 运行时管线</h4>
+        <p><strong>为什么要写</strong>：最终部署出去的是整条管线，不是光秃秃的 engine。engine 只管"给定输入张量，算出输出张量"；输入从哪来（相机原图要 resize、pad、归一化）、循环怎么跑（10 步去噪，每步换一个时间编码）、输出怎么用（反归一化成关节角度、按控制频率发给电机）、什么时候跑、出错怎么办，都不归它管。用户在意的延迟是"相机拍到 → 机械臂动起来"整段时间，管线里每个环节都算在内。</p>
+        <div class="tablewrap"><table>
+          <thead><tr><th>组成</th><th>内容</th><th>状态</th></tr></thead>
+          <tbody>
+            <tr><td>① engine 文件</td><td>A、B、C 三个 <code>.engine</code>，按设备和 TensorRT 版本编好</td><td><span class="pill done">已有</span></td></tr>
+            <tr><td>② 运行时程序（C++）</td><td>加载 engine、预分配显存、预处理 kernel、B → C×10 循环、Euler 更新、反归一化、CUDA Graph、计时和异常检查</td><td><span class="pill now">进行中</span></td></tr>
+            <tr><td>③ 配套数据</td><td>状态和动作的归一化参数、t_emb 表、tokenizer 或缓存好的指令 token、每个 engine 的精度配置</td><td><span class="pill fix">散在 .pt 和临时脚本里</span></td></tr>
+            <tr><td>④ 和机器人对接</td><td>ROS 2 节点：订阅相机和关节状态 → 跑管线 → 50 步动作放进队列 → 控制回路按频率取出；队列快用完时提前触发下一次推理</td><td><span class="pill plan">计划</span></td></tr>
+            <tr><td>⑤ 兜底和监控</td><td>超时、NaN、温度降频时停下或保持姿态；记录 p99 延迟</td><td><span class="pill plan">计划</span></td></tr>
+          </tbody>
+        </table></div>
+        <p>LLM 推理服务（vLLM、TensorRT-LLM）也是同一回事：调度器、KV cache 管理、批处理、分词、流式输出围绕着模型 kernel，大量工程量花在管线上。</p>
+        <p><strong>第一步：B + C×10 骨架</strong>。沿用 <code>src/tensorrt_intro/infer_async.cpp</code> 的写法（RAII 的 <code>DeviceBuffer</code> / <code>CudaStream</code> / <code>HostBuffer</code>、<code>CHECK_CUDA</code>、输入输出用 .bin 文件、计时取 median 和 P95），写 <code>src/vla/vla_infer.cu</code>：A 先不接，用参考数据里的 <code>img_emb</code> 代替；跑一次 B，再跑 10 步"C + Euler 更新"，输出 50×32 的动作和 PyTorch 参考比。C++ 读不了 .pt，所以先用一个小脚本把 img_emb（3×64×960）、lang_tokens（48，int32）、lang_mask、state（32）、noise（50×32）、整张 t_emb 表（10×720）、参考动作导成 .bin。</p>
+<pre><code>H2D：img_emb, lang_tokens, lang_mask, state, noise → x
+B.enqueueV3                         // 写出 k_cache、v_cache
+for i in 0..9:
+    C 的 t_emb 指向表的第 i 行
+    C.enqueueV3                     // 读 x、K/V，写 v
+    euler&lt;&lt;&lt;...&gt;&gt;&gt;(x, v, dt = -0.1, n = 1600)   // x += dt·v
+D2H：x → actions.bin               // 整个过程只在最后同步一次</code></pre>
+        <p><strong>几个设计点</strong>：</p>
+        <ul class="plain">
+          <li><strong>一个 IRuntime 反序列化多个 engine</strong>，加载写成函数，不复制两遍。</li>
+          <li><strong>B 的输出直接当 C 的输入</strong>：遍历两个 engine 的所有 I/O 张量，用 <code>std::map&lt;名字, DeviceBuffer&gt;</code> 按名字分配显存；名字已经分配过就检查大小相同、打印 <code>shared</code> 并跳过。结果 9 个张量里 <code>k_cache</code>（4,935,680 B）、<code>v_cache</code>（同）、<code>lang_mask</code>（192 B）由 B、C 共用，两边 <code>setTensorAddress</code> 指向同一个指针，B 写完数据就已经在 C 要读的位置，engine 之间不拷贝（不共用的话每次观测多拷约 9.9 MB）。显存大小按 <code>getTensorShape</code> 各维相乘 × 元素字节数算。</li>
+          <li><strong>Euler 更新在 GPU 上做</strong>：一个线程一个数，<code>x[i] += dt·v[i]</code>，共 1600 个数。放到 CPU 上的话每步都要拷回、算完再拷上去，还得同步等，10 步停 10 次。</li>
+          <li><strong>t_emb 每步改指向</strong>：时间编码表 10×720 启动时拷进显存一次，第 i 步用 <code>setTensorAddress</code> 让 C 的 <code>t_emb</code> 指向表的第 i 行，一个字节都不拷。</li>
+          <li><strong>只在最后同步一次</strong>：每步都同步的话，CPU 要等 GPU 做完才发下一步，GPU 在两步之间空着。</li>
+        </ul>
+        <p><strong>结果</strong>（Orin；还没接 A，每次观测跑 B 一次、C + Euler 10 次；预热 20 次后测 100 次；总时间用 CPU 墙钟，B 和 C×10 用 cudaEvent 分别计）：</p>
+        <div class="tablewrap"><table>
+          <thead><tr><th>engine</th><th class="num">端到端误差 rel_l2</th><th class="num">总时间（中位数 / P95）</th><th class="num">B</th><th class="num">C×10</th></tr></thead>
+          <tbody>
+            <tr><td>FP32（<code>prefix_fp32</code> + <code>denoise_fp32</code>）</td><td class="num">4.0e-6</td><td class="num">121.0 / 121.2 ms</td><td class="num">30.7 ms</td><td class="num">90.3 ms</td></tr>
+            <tr><td>FP16（<code>prefix_fp16nr</code> + <code>denoise_fp16</code>）</td><td class="num win">3.8e-3（噪声底线 6.2e-3）</td><td class="num win">62.7 / 63.2 ms</td><td class="num">10.5 ms</td><td class="num">52.2 ms</td></tr>
+          </tbody>
+        </table></div>
+        <p>误差和 Python 检查脚本测的一致；P95 比中位数只多约 0.5 ms，延迟很稳。FP16 下 C 每步 5.2 ms，和 trtexec 不开 CUDA Graph 时的 5.7 ms 接近；trtexec 开 CUDA Graph 是每步 3.78 ms，每步差约 1.4 ms 就是 kernel 启动开销，10 步约 14 ms。所以下一步录 CUDA Graph，预计 B + C×10 降到约 48 ms（推测，未测）。</p>
+        <p><strong>还没接的部分</strong>：A 还没接，<code>img_emb</code> 来自 .bin（PyTorch 算的视觉输出）。A 的输出名和 B 的输入名都叫 <code>img_emb</code>，按名字分配显存会自动让它们共用；接上要加载第三个 engine、输入换成 <code>pixels.bin</code>（[3,3,512,512]）、在 B 前面先跑 A。预计每次观测 +48 ms，A 的 FP16 误差（8.5e-3）也会传到动作上，要重新确认端到端误差低于噪声底线。</p>
+        <p class="small muted">TensorRT 加载时会报 "Using an engine plan file across different models of devices"，engine 就是在这台 Orin 上编的、结果和速度都正常。推测和日志里 "Unknown embedded device" 同一个原因：Jetson 上的 TensorRT 8.5 认不出设备型号（未验证）。</p>
+        </section>
+        <section class="sub" id="m10-mem"><h4 class="subt">显存：谁分配什么</h4>
+        <p>engine 运行时用到的显存分三类，只有输入输出归我们管：</p>
+        <div class="tablewrap"><table>
+          <thead><tr><th>放什么</th><th>谁分配</th><th>什么时候</th></tr></thead>
+          <tbody>
+            <tr><td>权重</td><td>TensorRT</td><td><code>deserializeCudaEngine</code> 加载 engine 时从文件读进显存</td></tr>
+            <tr><td>中间结果（每层的激活，比如 C 里前缀和动作拼成的 291 个 token 的 K/V）</td><td>TensorRT</td><td><code>createExecutionContext</code> 时按 <code>getDeviceMemorySize()</code> 一次分好，之后反复用</td></tr>
+            <tr><td>输入 / 输出张量（<code>img_emb</code>、<code>k_cache</code>、<code>x_t</code>、<code>v_t</code>…）</td><td><strong>我们</strong></td><td>启动时 <code>cudaMalloc</code>，再用 <code>setTensorAddress</code> 登记地址</td></tr>
+          </tbody>
+        </table></div>
+        <p>为什么 I/O 要调用者管：数据从哪来、结果送到哪、<code>k_cache</code> 要同时给 B 和 C 用，只有调用者知道；TensorRT 只要一个指针。</p>
+        <p><strong>按名字分配那一段</strong>：</p>
+<pre><code>for (Engine* e : {&amp;prefix, &amp;denoise}) {                  // 指针数组可以用范围 for
+    for (int i = 0; i &lt; e-&gt;engine-&gt;getNbIOTensors(); ++i) {  // 返回的是个数，只能计数 for
+        const char* name = e-&gt;engine-&gt;getIOTensorName(i);
+        const std::size_t bytes = tensorBytes(*e-&gt;engine, name);
+        if (bytes == 0) { /* 类型不支持，报错退出 */ }
+        DeviceBuffer&amp; buf = device[name];                   // 必须带 &amp;
+        if (buf.ptr) { /* 大小不同报错；相同打印 shared */ continue; }
+        CHECK_CUDA(cudaMalloc(&amp;buf.ptr, bytes));
+        buf.bytes = bytes;
+    }
+}</code></pre>
+        <ul class="plain">
+          <li><strong><code>device[name]</code> 只在 CPU 内存里建一个空的 DeviceBuffer</strong>（一个指针加一个整数，<code>ptr = nullptr</code>），不分配显存；显存要靠 <code>cudaMalloc</code>。"已经分配过"的判断 <code>if (buf.ptr)</code> 正好依赖这一点。</li>
+          <li><strong><code>DeviceBuffer&amp; buf</code> 是引用</strong>：给 map 里那一项起个别名，改 <code>buf.ptr</code> 就是改 map 里的东西。DeviceBuffer 的复制构造和复制赋值是 <code>= delete</code>，删掉的是"复制"这个操作，不禁止引用；<code>device[name]</code> 找不到时用默认构造就地新建，也不涉及复制。</li>
+          <li><strong>为什么禁止复制</strong>：析构函数会 <code>cudaFree(ptr)</code>，允许复制的话两个对象指向同一块显存，析构时释放两次（double free）。禁止复制保证一块显存只有一个主人；漏写 <code>&amp;</code> 时编译器直接报 "use of deleted function"，不会悄悄复制出一份。</li>
+          <li><strong>绑定地址用 <code>device.at(name)</code></strong>：<code>at</code> 找不到会抛异常、不会新建，真漏了马上报错，不会把空指针绑给 engine。</li>
+          <li><strong><code>tensorBytes</code></strong>：各维相乘 × 4（只接受 float32 和 int32，其他类型返回 0）。<code>k_cache</code> 是 [16, 5, 241, 64]，1,233,920 个数 × 4 = 4,935,680 B。顺带检查 <code>nbDims &lt; 0</code> 和某维 ≤ 0（动态形状时维度是 −1）。</li>
+        </ul>
+        <p><strong>t_emb 是 C 真实的输入</strong>：C 的输入是 <code>x_t</code> (1, 50, 32)、<code>t_emb</code> (1, 720)、<code>k_cache</code>、<code>v_cache</code> (16, 5, 241, 64)、<code>lang_mask</code> (1, 48)，输出 <code>v_t</code> (1, 50, 32)；B 的输入是 <code>img_emb</code>、<code>lang_tokens</code>（INT32）、<code>lang_mask</code>、<code>state</code>，输出 <code>k_cache</code>、<code>v_cache</code>。PyTorch 原版在去噪函数里由标量 t 现算时间编码，导出 C 时特意把这一步挪到外面：10 个 t 值（1.0, 0.9, …, 0.1）固定，用 float64 一次算好存成 <code>t_emb.bin</code>（10×720×4 B = 28.8 KB），既更准（正弦的角度最大约 1571 弧度，FP16 算不准）又不用每步重算。engine 有哪些输入输出，由导出时边界划在哪里决定，不一定和原版函数参数一样。查的办法：C++ 里遍历 <code>getNbIOTensors()</code>，对每个张量调 <code>getTensorIOMode</code>、<code>getTensorShape</code>；或者 <code>trtexec --verbose</code> 加载 engine 看日志。</p>
+        <p><strong>中间结果显存也可以自己管</strong>（只讲了，没做）：B 和 C 先后执行、从不同时运行，可以用 <code>createExecutionContextWithoutDeviceMemory()</code> 建上下文，按两者 <code>getDeviceMemorySize()</code> 的较大值分一块，再 <code>setDeviceMemory</code> 给两个上下文共用。前提是两者绝不能在不同 stream 上并行。更进一步可以实现 <code>IGpuAllocator</code>，让 TensorRT 的所有显存申请走自己的内存池。这里显存总共不到 1 GB，收益很小。</p>
+        </section>
+        <section class="sub" id="m10-kv"><h4 class="subt">VLA 的 KV cache</h4>
+        <p>B 处理前缀（241 个 token：192 个图像 + 48 个语言 + 1 个状态）时每层算出 K、V，存成 KV cache；去噪 10 步里 C 每一步让 50 个动作 token 去 attend 这 241 个 token，直接读 cache，不把前缀重算 10 遍（省约 900 GFLOP）。</p>
+        <div class="tablewrap"><table>
+          <thead><tr><th></th><th>LLM 逐 token 生成</th><th>SmolVLA</th></tr></thead>
+          <tbody>
+            <tr><td>怎么写入</td><td>每生成一个 token 追加一行，越来越长</td><td>每次观测由 B 一次写满，长度固定 241</td></tr>
+            <tr><td>怎么使用</td><td>每步读全部、再追加 1 行</td><td>10 步都只读不改</td></tr>
+            <tr><td>什么时候丢弃</td><td>对话结束</td><td>下一次观测由 B 整块覆盖</td></tr>
+            <tr><td>管理单位</td><td>vLLM 按块（通常 16 个 token）分配，块表记录每个请求用了哪些块（PagedAttention）</td><td>一次观测一整块 [16 层, 5 个 KV 头, 241, 64]，FP32 每块约 4.9 MB（FP16 约 2.5 MB）；启动时分配一次，从不重新分配</td></tr>
+          </tbody>
+        </table></div>
+        <p><strong>cache 的维护不在算子里</strong>：attention kernel 只拿 K、V 的指针去读。放在哪、什么时候写、覆盖、丢掉，都由运行时决定。PyTorch 原版用 transformers 的 <code>DynamicCache</code>，expert 的 self-attn 会把 50 个动作 token 的 K/V 追加上去，所以每步后要 <code>crop(241)</code> 剪掉；TensorRT 版里 C 在图内部把前缀和动作 K/V 临时拼成 291 个 token，用完就丢、不写回 <code>k_cache</code>，从运行时看 cache 是只读的，不需要 crop，大小也不会增长。</p>
+        <p><strong>相邻两帧之间基本不能复用</strong>：前缀内部是双向 attention，语言 token 也看图像 token。图像一变，第 1 层图像 token 的 K/V 要重算；第 1 层语言 token 的 K/V 只取决于词嵌入，不变；但第 1 层的 attention 已经把图像信息混进了语言 token 的输出，从第 2 层起语言 token 的 K/V 也全变了。能复用的只有约 1/16 × 48/241 ≈ 1.2%，不值得做。如果模型是"语言在前、图像在后、因果注意力"，语言部分就能整段复用，这就是 LLM 的 prefix caching。GQA（15 个 Q 头共用 5 个 KV 头）让 cache 小了 3 倍。</p>
+        <p><strong>不是每帧都推理</strong>：一次推理输出 50 步动作（action chunk），30 Hz 控制时要执行约 1.67 秒，相机每帧都拍，但只在动作快用完时才触发下一次推理（常见做法是执行到一半就提前拿最新一帧推理，即异步推理）。所以 62.7 ms 的含义是"每次推理 62.7 ms，必须短于一个动作块的执行时间"，现在远远够用；继续优化是为了能更频繁地推理、给感知和规划留 GPU 时间。</p>
+        <p><strong>自己管理 KV cache</strong>：要 cache 能增长、多个请求共用一个显存池、按块分页，就要运行时（显存池 + 块表）和自己写的 attention 算子（plugin，按块表读 K/V、写新 token）配合，标准 ONNX 算子只认连续张量。TensorRT-LLM 的 attention plugin + KV cache 管理器、vLLM 的 PagedAttention kernel + 调度器都是这个结构。单台机器人、前缀固定时不需要；一台服务器服务多台机器人时才需要。</p>
+        </section>
+        <section class="sub" id="m10-release"><h4 class="subt">engine 与发布流程</h4>
+        <p><strong>engine 绑定 TensorRT 版本和 GPU 型号</strong>：<code>.engine</code> 里装着编译时在这块 GPU 上实测挑出的 kernel（tactic）、按这些 kernel 的格式和精度排好的权重、中间结果的显存规划。换 TensorRT 版本要重编；换 GPU 型号会加载失败或报警告；PyTorch、onnxruntime 读不了它。类比：ONNX 像源代码，描述"算什么"；engine 像为某一种 CPU 编好的可执行文件。运行时只依赖 <code>libnvinfer.so</code> 和 CUDA 运行时，builder 和 ONNX 解析器用不到。</p>
+<pre><code>模型发新版本
+  ① 导出 ONNX（服务器上做一次，和设备无关）
+  ② 每种设备型号编一份 engine（必须在该型号真机上编）
+  ③ 验收：精度回归（端到端误差、仿真成功率）+ 延迟回归（p99）
+  ④ 打包：engine + 运行时程序 + 配置，打上版本号
+  ⑤ OTA 推送到机器人
+机器人启动：加载 engine（几秒）→ 一直循环推理（只加载，不编译）</code></pre>
+        <ul class="plain">
+          <li><strong>在哪编</strong>：预编译最常见，准备几台和量产机型号、系统版本一致的设备专门编；硬件型号杂时在设备上编，放在安装阶段（编 B 要几分钟，不能在推理关键路径上），带上 timing cache 加速重编。</li>
+          <li><strong>锁版本</strong>：整个机队的 JetPack、TensorRT 版本锁死，升级就重编全部 engine 并从 ③ 再验一遍。</li>
+          <li><strong>只换权重</strong>：结构不变时可以用 refit 直接替换 engine 里的权重。</li>
+          <li><strong>能回滚</strong>：新版本验收不过或上线出问题，退回上一个部署包。</li>
+        </ul>
+        <p><strong>最后交付的程序形态</strong>：先写的是跑一次就退出的命令行程序（读 .bin → 加载 → 跑 → 写 actions.bin → 打印延迟），用来验证对不对、多快；真正部署是常驻程序：启动时加载 engine、分配显存、录好 CUDA Graph，之后循环"等新观测 → 跑管线 → 动作放进队列"，通常包成 ROS 2 节点，或编成 <code>.so</code> 给机器人自己的控制程序调用；常和 engine、配置一起打进 Docker 镜像。aarch64 编出来的程序只能在 Orin 这类设备上跑。</p>
+        </section>
+        <section class="sub" id="m10-graph"><h4 class="subt">下一步：CUDA Graph</h4>
+        <p><strong>先说 stream 和同步</strong>：stream 是 CPU 和 GPU 之间的一条任务队列。带 Async 的调用（包括 <code>enqueueV3</code> 和 <code>&lt;&lt;&lt;&gt;&gt;&gt;</code> 启动 kernel）只负责排队、马上返回；<code>cudaStreamSynchronize(stream)</code> 让 CPU 停下来等队列清空。CPU 要用 GPU 的结果（读动作、写文件、计时到终点）之前必须同步。<code>runOnce</code> 只排队不等待，外面同步一次；每步都同步的话，GPU 做完一步就要等 CPU 排下一步，中间空转。</p>
+        <p><strong>为什么要录图</strong>：每次观测 CPU 要往队列里放几千个任务（B、C 编译后各有几百个 kernel，C 跑 10 遍），每个几微秒，加起来几毫秒。CUDA Graph 录一次、以后整段回放：</p>
+<pre><code>录制（只做一次）：
+    cudaStreamBeginCapture(stream)
+    runOnce()                          // 照常排队，GPU 不执行，只记下每个任务
+    cudaStreamEndCapture(stream, &amp;graph)
+    cudaGraphInstantiate(&amp;graphExec, graph)
+之后每次观测：
+    cudaGraphLaunch(graphExec, stream) // 一次调用提交整段
+    cudaStreamSynchronize(stream)</code></pre>
+        <p><strong>代价：录下来的参数是固定的</strong>。指针地址、拷贝字节数、kernel 参数都按录制时的值记下，回放时不再读变量。所以新输入要写到同一块锁页内存里；形状不能变（我们的形状都固定）。t_emb 每步改指向的写法要分两种情况：</p>
+        <div class="tablewrap"><table>
+          <thead><tr><th>怎么录</th><th>t_emb 每步改指向还对吗</th></tr></thead>
+          <tbody>
+            <tr><td>整个 10 步循环一起录</td><td>对。录到第 i 步时地址已经指向第 i 行，10 步各记各的地址</td></tr>
+            <tr><td>只录一步、回放 10 次，每次改指向</td><td>错。图里只记了录制那一刻的地址，之后的 <code>setTensorAddress</code> 不生效，10 次用同一行；要改成每步 <code>cudaMemcpyAsync</code> 把那一行拷进固定地址</td></tr>
+          </tbody>
+        </table></div>
+        <p><strong>TensorRT 的两个注意点</strong>：录制前先正常跑一遍 <code>enqueueV3</code>（预热就是在做这件事），第一次执行可能有不能被录进图的初始化；录制要用自己创建的非默认 stream。</p>
+        <p><strong>录哪一段</strong>：Graph 只能记录 stream 上的 GPU 任务，而应该录的是每次观测都要重复执行的那一段。<code>runOnce</code> 已经是一次观测在 GPU 上的完整流程（拷输入 → B → 10 × (C + Euler) → 拷回动作），所以只录它。<code>main</code> 里其他部分逐项看：</p>
+        <div class="tablewrap"><table>
+          <thead><tr><th>部分</th><th>能录吗</th><th>原因</th></tr></thead>
+          <tbody>
+            <tr><td>加载 engine、读文件</td><td>不能</td><td>CPU 工作（读硬盘、解析），不是 stream 上的任务</td></tr>
+            <tr><td><code>cudaMalloc</code> / <code>cudaFree</code></td><td>不能</td><td>分配和释放显存不能被录制</td></tr>
+            <tr><td>噪声、t_emb 表拷进显存</td><td>能，没必要</td><td>启动时只做一次，之后每次观测都一样</td></tr>
+            <tr><td>预热</td><td>没必要</td><td>预热就是为了录制前先正常跑通一遍</td></tr>
+            <tr><td><strong>一次观测（<code>runOnce</code>）</strong></td><td><strong>录这个</strong></td><td>每次都重复，kernel 启动开销集中在这里</td></tr>
+            <tr><td><code>cudaStreamSynchronize</code></td><td>不能</td><td>录制时 GPU 不执行，没有东西可等，调用会报错</td></tr>
+            <tr><td>计时（<code>steady_clock</code>）、写 <code>actions.bin</code></td><td>不能</td><td>CPU 读时钟、写文件，而且要等同步之后才能做</td></tr>
+          </tbody>
+        </table></div>
+        <p>100 次观测录成一张大图技术上可以，但没意义：真实部署时两次观测之间 CPU 要取新相机图像、把动作发给电机，这些不能进图，所以图以"一次观测"为单位。一次观测录成图后，CPU 开销已经从几千次 kernel 启动降到 1 次 <code>cudaGraphLaunch</code>。</p>
+        <p>之后 <code>runOnce</code> 会变大：预处理 kernel（resize + pad）、engine A、反归一化 kernel 都是 GPU 任务，加进 <code>runOnce</code> 就自动录进图里；相机采集、发 ROS 2 消息永远在图外面。</p>
+        <p><strong>代码放在哪</strong>：约 30 行，全在 <code>main</code> 里预热之后、计时之前，<code>runOnce</code> 不用改。同一次运行里两种方式各测 100 次，加速多少直接对比：</p>
+<pre><code>（现有）预热 20 次 runOnce
+（新增）录制：BeginCapture → runOnce()（返回 false 就报错）→ EndCapture → graph
+        实例化：graph → graphExec（可以反复执行的版本）
+（现有）计时 100 次：runOnce() + 同步          → "不用 Graph"
+（新增）计时 100 次：cudaGraphLaunch + 同步    → "用 Graph"
+（现有）写出 actions.bin（这时是 Graph 跑出的结果）→ dump_bins.py check 验证</code></pre>
+        <div class="tablewrap"><table>
+          <thead><tr><th>#</th><th>写什么</th><th>用到的 API</th></tr></thead>
+          <tbody>
+            <tr><td>①</td><td>两个 RAII 小结构体，仿照 <code>CudaEvent</code>：一个装 <code>cudaGraph_t</code>，析构调 <code>cudaGraphDestroy</code>；一个装 <code>cudaGraphExec_t</code>，析构调 <code>cudaGraphExecDestroy</code></td><td>—</td></tr>
+            <tr><td>②</td><td>录制</td><td><code>cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal)</code> → <code>runOnce()</code> → <code>cudaStreamEndCapture(stream, &amp;graph)</code></td></tr>
+            <tr><td>③</td><td>实例化</td><td><code>cudaGraphInstantiate(&amp;exec, graph, nullptr, nullptr, 0)</code>（Orin 是 CUDA 11.4，用 5 个参数的版本）</td></tr>
+            <tr><td>④</td><td>第二个计时循环</td><td>复制现有循环，把 <code>runOnce()</code> 换成 <code>cudaGraphLaunch(exec, stream)</code>，结果存另一组数组，各 report 一次</td></tr>
+          </tbody>
+        </table></div>
+        <p><strong>录制时的规矩</strong>：录制期间 stream 上的操作只记录、不执行，所以 <code>runOnce</code> 里不能有同步、<code>cudaMalloc</code> / <code>cudaFree</code>、在 CPU 上读 GPU 结果（现在都没有）。<code>cudaEventRecord</code> 可以录，它会成为图里的一个节点，所以 B、C 各自的计时在 Graph 模式下照样能用。</p>
+        <p><strong>验收标准</strong>：精度上 Graph 模式写出的 <code>actions.bin</code> 和之前一样（FP16 rel_l2 约 3.8e-3）；时间上预计 C×10 从约 52 ms 降到约 38 ms，B 也略快，每次观测从 62.7 ms 降到约 48 ms（预估，未实测）。比预期慢很多时，用 nsys 看时间线里 GPU 是否还有空隙。</p>
+        <p class="small muted">状态：计划，代码还没写。</p>
+        </section>
+        <section class="sub" id="m10-pit"><h4 class="subt">易错</h4>
+        <ul class="plain">
+          <li>易错：Euler kernel 的越界判断写成 <code>if (idx &gt; n) return;</code>。启动了 7 × 256 = 1792 个线程，<code>idx == 1600</code> 的那个会写 <code>x[1600]</code>，悄悄覆盖后面的显存，不报错。下标是 0…n−1，必须用 <code>&gt;=</code>。</li>
+          <li>易错：<code>runOnce</code> 里 B 之后就 <code>return true;</code>，10 步循环和 <code>cudaEventRecord(evEnd)</code> 都没执行，后面算时间时报 "invalid resource handle"。编译器的 "loop is not reachable" 和 "missing return" 警告就是在提示这件事。</li>
+          <li>易错：程序中途退出，<code>dump_bins.py check</code> 读到的是上一次留下的 <code>actions.bin</code>，误差看起来是对的。验收前先删掉旧输出，或看修改时间。</li>
+          <li>易错：<code>for (int i : e-&gt;engine-&gt;getNbIOTensors())</code>，返回值是一个数，不能用冒号遍历，要写计数 for。</li>
+          <li>易错：<code>cudaMemcpyAsync</code> 的第 1 个参数是目标、第 2 个是来源；拷噪声应该是目标 x、来源 <code>noise.ptr</code>，大小 <code>noise.bytes</code>。</li>
+          <li>易错：<code>cudaEventRecord</code> 要传封装里的 <code>.event</code> 和 <code>stream.stream</code>，不传 stream 就记到默认 stream 上了。</li>
+          <li>易错：字节数用 <code>int</code> 接，和 <code>std::size_t</code> 比较有符号警告、大张量会溢出；字节数、元素个数统一用 <code>std::size_t</code>。</li>
+        </ul>
+        </section>
       </div>
 
       <div class="blk ch" id="m10-ch4"><h3><span class="chn">4</span>复习</h3>
@@ -449,7 +622,8 @@ tnow=56;draw();
           <li>讲清楚 ACT 部署的完整故事：模型结构（ResNet-18 图像主干 + Transformer encoder 4 层 / decoder 1 层，输出 100×14 的动作块）→ 导出（归一化放进 ONNX、opset 16）→ TensorRT FP32 / FP16（17.0 → 5.56 ms，CUDA Graph 3.70 ms）→ 误差（rel L2 ≤ 1.1e-3，最大 2.2e-3 rad；目前只有随机输入）。</li>
           <li>三层评估：系统指标（延迟、P95 / P99、功耗）、离线动作误差（数据集回放）、闭环仿真成功率（带置信区间）；为什么离线误差小不代表闭环一定成功（误差累积）。</li>
           <li>部署工作日常做什么：导出转换、性能分析、量化、精度验证、工程整合、少量自定义算子、迁移和回归。</li>
-          <li>延迟预算：控制频率决定推理时间上限（例如 30 Hz → 推理要远小于 33 ms）。</li>
+          <li>延迟预算：控制频率决定推理时间上限（例如 30 Hz → 推理要远小于 33 ms）；输出动作块时，上限变成"一个动作块的执行时间"。</li>
+          <li>讲清自己的 SmolVLA C++ 管线：B 写 K/V、C 读 K/V 用同一块显存不拷贝；t_emb 每步改指向；Euler 放 GPU；只在最后同步一次；FP16 62.7 ms、误差 3.8e-3。</li>
         </ul>
         <h4>应该会</h4>
         <ul class="plain">
@@ -461,6 +635,7 @@ tnow=56;draw();
         <h4>加分</h4>
         <ul class="plain">
           <li>Action chunking、temporal ensembling 和推理频率的关系。</li>
+          <li>多 engine 管线的显存管理：I/O 按名字共用、中间结果显存共用（<code>createExecutionContextWithoutDeviceMemory</code>）、CUDA Graph 录制时地址固定的问题。</li>
           <li>VLA 部署（见端侧 VLA 论文模块）、ROS 2 接入、异步推理。</li>
           <li>硬件不统一时的软件分层（接口层 + 配置）。</li>
         </ul>
@@ -487,9 +662,25 @@ tnow=56;draw();
         <li>ACT 的 CUDA Graph 收益为什么这么大？为什么现在不建议给 LayerNorm 写 plugin？什么情况下才值得写？</li>
         <li>FP16 最大误差 2.2e-3 弧度能说明部署没问题吗？还缺哪两层验证？</li>
         <li>生产中部署工作主要做哪几类事？既然很少从零手写 GEMM，为什么还要学它？</li>
+        <li>engine 用到的显存分哪三类？哪一类归调用者管，为什么？</li>
+        <li><code>device[name]</code> 会不会分配显存？<code>DeviceBuffer&amp; buf</code> 漏写 <code>&amp;</code> 会怎样？DeviceBuffer 为什么禁止复制？绑定地址时为什么用 <code>at</code>？</li>
+        <li>B 的 <code>k_cache</code> 输出为什么不需要拷给 C？如果每步都 <code>cudaStreamSynchronize</code>，时间会怎么变？</li>
+        <li>t_emb 为什么是 C 的输入，而不是在 engine 里由 t 现算？怎么查一个 engine 有哪些输入输出？</li>
+        <li>SmolVLA 的 KV cache 和 LLM 的有哪些不同？为什么相邻两帧基本不能复用？哪一小部分能复用、约占多少？</li>
+        <li>FP16 管线 62.7 ms，为什么说延迟已经够用？还要继续优化的理由是什么？</li>
+        <li>engine 能不能拷到另一种 GPU 或另一个 TensorRT 版本上用？生产中 engine 在哪编、什么时候编？</li>
+        <li>CUDA Graph 为什么能省掉约 14 ms？整段录和只录一步，t_emb 改指向分别对不对？</li>
+        <li>Euler kernel 用 <code>idx &gt; n</code> 判断越界会怎样？为什么这种 bug 最危险？</li>
         <li>SmolVLA 的一次推理为什么像 LLM 的 prefill + decode？为什么拆成 3 个 engine、循环放在 C++ 里？哪一块计算量最大？</li>
         <li>导出 SigLIP 时遇到的两个问题各是什么原因？为什么"不传 mask""直接加整张位置编码表"不改变结果？怎么证明？</li>
         <li>855 个 ONNX 节点里 97 个 MatMul、50 个 ReduceMean、12 个 Tanh 分别从哪来？</li>
+        <li>为什么说部署的是整条管线而不是 engine？一个 VLA 部署包里除了 engine 还有哪些东西？</li>
+        <li>B 和 C 之间的 K/V 为什么共用显存而不是 B 跑完再拷给 C？如果拷贝，要拷多少字节？</li>
+        <li>每步切换 t_emb 可以用 <code>cudaMemcpyAsync</code> 拷那一行，或者每步重新 <code>setTensorAddress</code> 指向第 i 行。各有什么好处？录 CUDA Graph 时哪种会出问题？</li>
+        <li>Euler 更新为什么放在 GPU 上？为什么整条管线只在最后同步一次？</li>
+              <li>录 CUDA Graph 时，<code>runOnce</code> 里每步 <code>setTensorAddress("t_emb", 第 i 行)</code> 后紧跟 <code>enqueueV3</code>。回放时第 i 步用的是哪一行？为什么？</li>
+        <li>回放时拷贝输入用的是录制那一刻的锁页内存地址。真实部署中每次观测的图像都不同，新图像怎么喂进去？</li>
+        <li><code>main</code> 里哪些部分不能录进 Graph？为什么不把 100 次观测录成一张大图？</li>
       </ul>
       <h3>面试高频问题</h3><ul class="plain">
         <li>介绍一下你的部署项目：难点是什么？怎么优化的？最后效果用什么指标说明？</li>
