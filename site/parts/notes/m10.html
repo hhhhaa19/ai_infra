@@ -353,9 +353,9 @@ tnow=56;draw();
           </tbody>
         </table></div>
         <p>风险：原代码的 KV cache 是 Python 对象 <code>DynamicCache</code>（还带追加再裁剪），要写包装层换成纯张量；自定义二维注意力掩码导出后要验证；FP16 精度要逐块对比；opset 要按 TensorRT 8.5 选。</p>
-        <p>后续步骤：② Orin 上先 FP32 再 FP16，逐块和 PyTorch 参考输出对比 → ③ C++ 串起来（预处理 kernel、KV 常驻显存、Euler 更新 kernel、循环在 C++）→ ④ 固定输入和噪声做端到端对比 → ⑤ nsys 找瓶颈，依次试提前算交叉注意力 K/V、CUDA Graph、视觉 INT8、减少去噪步数、异步推理 → ⑥ 延迟 / 离线动作误差 / 仿真成功率三层评估（<code>smolvla_base</code> 没有在具体任务上微调，到这一步要找 LIBERO 微调权重或自己微调）。</p>
+        <p><strong>整体路径</strong>：先分别把 A、B、C 导出成 ONNX，在 Orin 上对照 PyTorch 跑通 FP32 / FP16（见本节下表）；再用 C++ 管线把三个 engine 串起来（见 <a href="#m10-runtime">C++ 运行时管线</a>），随后补 CUDA Graph、nsys 逐层 profile、INT8 PTQ、提前算交叉注意力 K/V 和减少去噪步数。做仿真闭环评估时，由于 <code>smolvla_base</code> 没有在具体任务上微调，需要换成 LIBERO 微调权重或自行微调。</p>
         <p><strong>① 引擎 A 的导出</strong>：<code>src/vla/export_vision.py</code>把 ×2−1 → SigLIP → post_layernorm → connector → ×√960 包成一个模型，resize 和补边留在外面；PyTorch 跑两组随机图把输入输出存成 <code>vision_io.pt</code>，以后 onnxruntime 和 TensorRT 都拿它对答案。</p>
-        <p>PyTorch 在这里只做两件事：导出需要它实际跑一遍来记录计算图（tracing），以及留下标准答案；部署到 Orin 后不需要 PyTorch。三次 CPU 作业：</p>
+        <p>PyTorch 在这里只做两件事：导出需要它实际跑一遍来记录计算图（tracing），以及留下标准答案；部署到 Orin 后不需要 PyTorch。导出时的三个要点：</p>
         <ol class="plain">
           <li><strong>tracing 时报 IndexError</strong>：SigLIP 每层前要生成 attention mask，要用到 patch 总数 1024；导出时这个数被换成"会记账的张量"，transformers 误以为是旧版本的调用方式（传一串位置编号），去取第一个元素就越界。这是库的兼容 bug，只在导出时触发。我们的图都是满图，mask 全是"可以"，于是不调用 <code>embed_image</code>，手动依次调用 embeddings → encoder（不传 mask）→ post_layernorm → connector，和原版的最大差值 0。</li>
           <li><strong>onnxruntime 加载失败</strong>：SmolVLM 为了支持任意尺寸的图，位置编号的算法是"相对坐标 → 查落在哪个格子 → 按条件写回"，导出后变成 NonZero、ScatterND 这类"按数据决定往哪写"的节点，ScatterND 的输入类型前后不一致（float 和 int64）；就算能加载，TensorRT 对这类节点的支持也差。满图时编号就是 0～1023，改成直接加整张位置编码表 [1024, 768]。</li>
@@ -390,10 +390,7 @@ tnow=56;draw();
           <li><strong>FP32 速度合理吗</strong>：3 张图约 650 GFLOP，226 ms 约 2.9 TFLOPS，约 1300 MHz 下 FP32 峰值的 55%（估算）。FP16 快约 4.6 倍。</li>
           <li><strong>8.5e-3 够不够</strong>：对 FP16 的 ViT 常见，但最终要等整条管线输出动作后在动作上看。</li>
         </ol>
-        <p><strong>③ 引擎 B（VLM 前缀 → KV cache）的导出脚本已写好、还没跑</strong>（<code>src/vla/export_prefix.py</code>）。输入 <code>img_emb [3,64,960]</code>（直接接引擎 A 输出）、<code>lang_tokens [1,48]</code>（int32）、<code>lang_mask [1,48]</code>、<code>state [1,32]</code>；输出 <code>k_cache</code>、<code>v_cache</code> 各 [16, 5, 241, 64]。</p>
-        <p>attention mask 和位置编号只依赖 <code>lang_mask</code>，放在图里算，原版的 cumsum 改成乘一个上三角全 1 矩阵（TensorRT 一定支持矩阵乘）。和原版的两处不同（导出后会逐层对比）：RoPE 原版用下标赋值写结果，导出会变成 ScatterND，改成 cat，数学上一样；补齐的 token 让它至少能看自己，否则这一整行 softmax 在 FP16 下是 NaN，并通过 V 传给所有 token，真 token 的 K、V 不受影响。</p>
-        <p>提前记下的 FP16 风险：RoPE 的角度最大约 240 弧度，FP16 在 240 附近的精度只有 0.125，所以编 FP16 时 RoPE 也要留在 FP32（<strong>待验证</strong>）。</p>
-        <p><strong>④ 引擎 A 的算子按计算量拆开（讲解）</strong>：855 个节点里真正做计算的只有 5 类，其余 Reshape / Transpose / Constant 只是挪数据、摆形状。一张图的路径：像素 [0,1] → [−1,1] → Conv patch embed（[3,512,512] → [1024,768]，约 1.2 GFLOP，本质是每块 768 个像素乘 [768,768] 的矩阵）→ 加位置编码 → 12 层 transformer（约 213 GFLOP）→ post LayerNorm → pixel shuffle（4×4 块拼成一个 token，1024 → 64 个 token、每个 12288 维，只挪数据）→ connector MatMul 12288 → 960（约 1.5 GFLOP）→ 乘 √960。</p>
+        <p><strong>③ 引擎 A 的算子拆解</strong>：855 个节点里真正做计算的只有 5 类，其余 Reshape / Transpose / Constant 只是挪数据、摆形状。一张图的路径：像素 [0,1] → [−1,1] → Conv patch embed（[3,512,512] → [1024,768]，约 1.2 GFLOP，本质是每块 768 个像素乘 [768,768] 的矩阵）→ 加位置编码 → 12 层 transformer（约 213 GFLOP）→ post LayerNorm → pixel shuffle（4×4 块拼成一个 token，1024 → 64 个 token、每个 12288 维，只挪数据）→ connector MatMul 12288 → 960（约 1.5 GFLOP）→ 乘 √960。</p>
         <div class="tablewrap"><table>
           <thead><tr><th>每张图约 215 GFLOP</th><th class="num">计算量</th><th class="num">占比</th></tr></thead>
           <tbody>
@@ -406,11 +403,15 @@ tnow=56;draw();
           <li><strong>时间在 MatMul，但小算子的时间占比会高于 1%</strong>：它们受带宽限制，时间花在读写显存而不是计算上，具体多少要逐层 profile，<strong>还没测</strong>。</li>
           <li><strong>Tensor Core 只用到三成左右</strong>：FP32 226 ms ≈ 2.9 TFLOPS（CUDA core）；FP16 49 ms ≈ 13 TFLOPS，按 64 个 Tensor Core、1300 MHz 估的 FP16 峰值约 42 TFLOPS（<strong>没查文档核实</strong>），还有优化空间。</li>
           <li><strong>精度问题只出在 LayerNorm</strong>：ViT 残差流里有少数"离群通道"值到几百，|x − 均值| &gt; 256 时平方超过 65504。另外两个看起来危险的算子没事：Softmax 在 TensorRT 里先减每行最大值；GELU（tanh 近似）里的 x³ 在 |x| &gt; 40 时会变成 inf，但 tanh(±inf) = ±1，正数原样输出、负数输出 0，结果仍正确。</li>
-          <li><strong>引擎 B 为什么还要再跑一次导出</strong>：上次的脚本虽然加载了整个模型，但只 trace 了 SigLIP + connector，16 层 Llama 从没导出过；参考答案（原版 RoPE 和 mask 下的 K / V cache，存成 <code>prefix_io.pt</code>）也要在加载模型的那次运行里算。可以把引擎 C（去噪一步）的导出写进同一个脚本，一次 srun 都导出（还没定）。到了引擎 B，同样几类算子的变化是：LayerNorm 换成 RMSNorm、多了 RoPE、注意力变成 15 个 Q 头配 5 个 KV 头（GQA）。</li>
         </ol>
-        <p><strong>⑤ A、B、C 全部在 Orin 上跑通</strong>。先解决一个导出前的问题：checkpoint 里 VLM 文本部分和动作专家存成 <strong>bf16</strong>，transformers 按 config 的 <code>torch_dtype: bfloat16</code> 把这两部分建成 bf16（视觉部分是 FP32，所以 A 当初没事）。</p>
-        <p>onnxruntime CPU 版没有 bf16 矩阵乘，TensorRT 8.5 不支持 bf16，所以导出前整体 <code>.float()</code>：bf16 的 8 位指数和 FP32 相同、尾数是 FP32 的前 7 位，转成 FP32 只是在尾数后面补 0，值完全不变。</p>
-        <p>怎么判断 FP16 误差"够小"：同一个模型用原生 bf16 算一遍、用 FP32 算一遍，两者的动作差距就是模型在自己训练精度下本来就有的误差，叫<strong>噪声底线</strong>。TensorRT FP16 的端到端误差只要不超过它，就说明 FP16 没有带来超出模型本身的精度损失。这比凭经验定一个 1e-2 之类的阈值更有依据，因为阈值随模型和输出范围变（动作范围约 ±1.7）。</p>
+        <p><strong>④ 引擎 B、C 的导出要点</strong>（<code>src/vla/export_prefix.py</code>、<code>export_denoise.py</code>）：B 输入 <code>img_emb [3,64,960]</code>（接引擎 A 输出）、<code>lang_tokens [1,48]</code>（int32）、<code>lang_mask [1,48]</code>、<code>state [1,32]</code>，输出 <code>k_cache</code>、<code>v_cache</code> 各 [16, 5, 241, 64]；C 输入 <code>x_t</code>、<code>t_emb</code>、<code>k_cache</code>、<code>v_cache</code>、<code>lang_mask</code>，输出速度 <code>v_t</code>。</p>
+        <p>B 和 A 相比，同样几类算子的变化是：LayerNorm 换成 RMSNorm、多了 RoPE、注意力变成 15 个 Q 头配 5 个 KV 头（GQA）。导出时做了三处处理（导出后与原版逐层对比）：</p>
+        <ul class="plain">
+          <li><strong>bf16 先转 FP32</strong>：checkpoint 里 VLM 文本部分和动作专家存成 <strong>bf16</strong>（视觉部分是 FP32），onnxruntime CPU 版没有 bf16 矩阵乘且 TensorRT 8.5 不支持 bf16，所以导出前整体 <code>.float()</code>——bf16 与 FP32 指数位相同，转 FP32 只是尾数补 0，值完全不变。</li>
+          <li><strong>去掉不支持的动态节点</strong>：attention mask 和位置编号只依赖 <code>lang_mask</code>，放在图里算，原版的 cumsum 改成乘上三角全 1 矩阵（TensorRT 一定支持矩阵乘）；RoPE 原版用下标赋值写结果会导出成 ScatterND，改成 cat，数学等价。</li>
+          <li><strong>padding token 至少能看自己</strong>：全被遮掉的行在 FP16 下 softmax 会出 NaN 并通过 V 传给所有 token，让 padding token 至少看见自己即可消掉 NaN，真实 token 的 K、V 不受影响。</li>
+        </ul>
+        <p><strong>⑤ A、B、C 全部在 Orin 上跑通</strong>：怎么判断 FP16 误差"够小"？同一个模型用原生 bf16 算一遍、用 FP32 算一遍，两者的动作差距就是模型在自己训练精度下本来就有的误差，叫<strong>噪声底线</strong>。TensorRT FP16 的端到端误差只要不超过它，就说明 FP16 没有带来超出模型本身的精度损失。这比凭经验定一个 1e-2 之类的阈值更有依据，因为阈值随模型和输出范围变（动作范围约 ±1.7）。</p>
         <div class="tablewrap"><table>
           <thead><tr><th>引擎</th><th class="num">FP32</th><th class="num">FP16 方案</th><th>留 FP32 的部分</th><th class="num">FP16 单引擎误差（rel_l2）</th></tr></thead>
           <tbody>
@@ -435,7 +436,7 @@ tnow=56;draw();
           <li><strong>只修 RMSNorm 还不够</strong>：第二个样本的端到端误差 1.26e-2，超过噪声底线，而且是 K 的误差偏大。RoPE 用位置 × 频率得到旋转角度，最大约 240 弧度，FP16 在 240 附近相邻两个数相差 0.125，角度误差这么大时 cos / sin 就不准了。RoPE 也留 FP32 后 K 的误差减半，端到端降到底线以下。</li>
           <li><strong>怎么确认是 RoPE</strong>：RoPE 只作用于 Q、K，V 不经过它。改完之后 K 的误差变了、V 的没变，正好对上；如果是别的层的问题，V 也应该跟着变。</li>
           <li><strong>代价</strong>：两步共 594 个节点留 FP32，延迟只多约 0.2 ms。这些都是逐元素或规约的小算子，时间在矩阵乘上，矩阵乘仍走 FP16 Tensor Core（和 A 的情况相同）。</li>
-          <li><strong>下一步看哪</strong>（<strong>没做逐层 profile</strong>）：C 跑 10 步共约 38 ms，是最大的一块；每步约 10 GFLOP 却要 3.78 ms，只有约 2.6 TFLOPS，大概率卡在 kernel 启动和小矩阵乘上。可做的：把 10 步整个录成一个 CUDA Graph；cross-attn 层的 K/V 投影只依赖 B 的输出、10 步里都一样，可以挪进 B 只算一次。A 的 48 ms 排第二。</li>
+          <li><strong>单引擎 CUDA Graph 下的主要耗时</strong>（<strong>没做逐层 profile</strong>）：C 跑 10 步共约 38 ms，是 B + C×10 里最大的一块；每步约 10 GFLOP 却要 3.78 ms（约 2.6 TFLOPS），大概率卡在 kernel 启动和小矩阵乘上。除 C++ 整段录 CUDA Graph（见下一节）外，cross-attn 层的 K/V 投影只依赖 B 的输出、10 步里不变，也可以挪进 B 只算一次。A 的 48 ms 排第二。</li>
         </ol>
         <p class="small muted">还没做：选 FP32 节点的脚本是临时的，还没做成可复用的构建脚本。</p>
         </section>
@@ -678,7 +679,7 @@ D2H：x → actions.bin               // 整个过程只在最后同步一次</c
         <li>B 和 C 之间的 K/V 为什么共用显存而不是 B 跑完再拷给 C？如果拷贝，要拷多少字节？</li>
         <li>每步切换 t_emb 可以用 <code>cudaMemcpyAsync</code> 拷那一行，或者每步重新 <code>setTensorAddress</code> 指向第 i 行。各有什么好处？录 CUDA Graph 时哪种会出问题？</li>
         <li>Euler 更新为什么放在 GPU 上？为什么整条管线只在最后同步一次？</li>
-              <li>录 CUDA Graph 时，<code>runOnce</code> 里每步 <code>setTensorAddress("t_emb", 第 i 行)</code> 后紧跟 <code>enqueueV3</code>。回放时第 i 步用的是哪一行？为什么？</li>
+        <li>录 CUDA Graph 时，<code>runOnce</code> 里每步 <code>setTensorAddress("t_emb", 第 i 行)</code> 后紧跟 <code>enqueueV3</code>。回放时第 i 步用的是哪一行？为什么？</li>
         <li>回放时拷贝输入用的是录制那一刻的锁页内存地址。真实部署中每次观测的图像都不同，新图像怎么喂进去？</li>
         <li><code>main</code> 里哪些部分不能录进 Graph？为什么不把 100 次观测录成一张大图？</li>
       </ul>
