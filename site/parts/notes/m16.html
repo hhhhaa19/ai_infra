@@ -1,7 +1,7 @@
 <article class="mod" id="m16" hidden>
       <div class="eyebrow">模块 16</div>
       <h2>FlashAttention：从 roofline 到手写 FA2（FP32）</h2>
-      <p class="why"><strong>主线</strong>：标准 attention 慢，不是因为算得多，而是因为把 N×N 的中间矩阵反复写进、读出显存。FlashAttention 用分块 + online softmax 把 matmul、softmax、matmul 融合进一个 kernel，N×N 矩阵从不落到 HBM；FA2 数学不变，靠改分工让 GPU 少闲着。第 2 章是手写的朴素版（三个 kernel 依次跑）和它在 Orin 上的实测，作为对照基线；第 3 章是手写的 FlashAttention v1（一个线程一行）、causal 整块跳过和 ncu 分析；第 4 章是照着 ncu 结论设计的 FA2 分工（寄存器分块）；第 5 章是 float4 读 shared 和 K/V 双缓冲，以及 FP32 为什么停在峰值的 44%。全部版本的数字见第 1 章的结果总览。</p>
+      <p class="why"><strong>主线</strong>：标准 attention 慢，不是因为算得多，而是因为把 N×N 的中间矩阵反复写进、读出显存。FlashAttention 用分块 + online softmax 把 matmul、softmax、matmul 融合进一个 kernel，N×N 矩阵从不落到 HBM；FA2 数学不变，靠改分工让 GPU 少闲着。第 1 章先看全版本结果总览和 roofline 分析；第 2～5 章是 Orin 上手写的 FP32 CUDA-core 演进（朴素版 → v1 一个线程一行 + causal 跳块 → v2 寄存器分块 → v3 float4 → v4/v4r 双缓冲，到 44% FP32 峰值）；第 6 章对照论文版 Tensor Core（<code>mma</code>）的 FA1 / FA2、PyTorch SDPA 以及 FlashDecoding / FA3 / FA4；第 7 章讲分段计算的 LSE 合并接口。</p>
       <div class="blk ch" id="m16-ch1"><h3><span class="chn">1</span>基础</h3>
         <section class="sub" id="m16-sum"><h4 class="subt">结果总览</h4>
         <p>Orin，锁频 1300 MHz，FP32，单位 ms；全部形状通过正确性检查。下表是同一次重跑的数字，和后面各节单独测的数字差几个百分点。</p>
@@ -764,9 +764,9 @@ draw();
         <div class="note good"><strong>整条线的规律</strong>：每一版都先用 ncu 找最大的停顿，再改。v1 等 shared → v2 寄存器分块；v2 LDS 指令太多 → v3 float4；v2/v3 等显存 → v4r 双缓冲。和 GEMM 的 ③→⑦ 是同一条路。</div>
         </section>
       </div>
-      <div class="blk ch" id="m16-ch2"><h3><span class="chn">6</span>FlashAttention 演进</h3>
-        <section class="sub" id="m16-s2"><h4 class="subt">FA1：分块 + online softmax</h4>
-        <p>把 Q、K、V 切成小块搬进 shared memory，在片上算完 S 的一小块、softmax、乘 V，只把 O 写回。难点是 softmax 要整行的最大值和总和，分块时只看得到一部分——用模块 14 的 online softmax 维护 m（目前最大值）、l（目前指数和）、acc（目前的加权和），新块来了最大值变大就把旧结果按 e^(m_old − m_new) 缩小。结果和一次性计算<strong>完全一样</strong>（标题里的 Exact）。</p>
+      <div class="blk ch" id="m16-ch2"><h3><span class="chn">6</span>论文版（Tensor Core）与后续演进</h3>
+        <section class="sub" id="m16-s2"><h4 class="subt">论文版 FA1：Tensor Core 与反向重算</h4>
+        <p>数学上和第 3 章手写 v1 用同一套分块 + online softmax（维护 m、l、acc，新块来了最大值变大就把旧结果按 e^(m_old − m_new) 缩小，与一次性计算<strong>完全等价</strong>，即标题里的 Exact）；区别在于论文版 FA1 跑在 A100 Tensor Core 上，并包含反向重算：</p>
 <pre><code>一行分数 [1, 3 | 2, 5]，对应 v = [10, 20 | 30, 40]，分两块
 第 1 块：m = 3，l = e^−2 + e^0 = 1.135，acc = 0.135×10 + 1×20 = 21.35（不除）
 第 2 块：m = 5，α = e^(3−5) = 0.135
@@ -776,8 +776,8 @@ draw();
         <p>每来一块 K、V 的三步：① S 块 = Q·K 块ᵀ（Tensor Core）→ ② 用 S 块更新 m、l，算出 P 块（寄存器里）→ ③ acc = α·acc + P 块·V 块（Tensor Core）；全部看完 O = acc / l。</p>
         <p><strong>online softmax 让融合成为可能，融合让"受带宽限制"消失</strong>。额外显存只有 m、l，是 O(N)；反向时只存 m、l，在片上重算 S、P，FLOPs 更多但读写少得多，整体更快——受带宽限制时多算比多搬划算。</p>
         </section>
-        <section class="sub" id="m16-s3"><h4 class="subt">FA2：减少空闲</h4>
-        <p>FA1 只用到 A100 峰值的 25～40%，FA2 到 50～73%，约快 2 倍。浪费在三处，对应三项改动：</p>
+        <section class="sub" id="m16-s3"><h4 class="subt">论文版 FA2：Tensor Core 分工</h4>
+        <p>第 4 章的 v2 把 FA2 的"外层遍历 Q + 寄存器分块 + warp 内规约"用在了 FP32 CUDA core 上；论文版 FA2 则跑在 <strong>FP16 Tensor Core</strong> 上，在 A100 上把利用率从 FA1 的 25～40% 提到 50～73%（约快 2 倍）。原论文消除的浪费有三处，对应三项改动：</p>
         <ol class="plain">
           <li><strong>很多 SM 没活干 → 外层改成遍历 Q</strong>。FA1 的实现里一个 block 包办一个头，1 句话 × 12 个头只有 12 个 block，A100 的 108 个 SM 有 96 个闲着。FA2 每 128 行 Q 是一个独立的 block：12 × (4096 ÷ 128) = 384 个。外层是 Q 还有一个好处：O 一直留在寄存器里，看完所有 K、V 才写一次；FA1 外层是 K、V，每个 O 块只算了一部分就得存回显存、下一轮再读回（4 块 × 4 轮约 16 次对 4 次）。代价是 K、V 被每个 Q 块读一遍，但它们只读、常在 L2 里。</li>
           <li><strong>Tensor Core 在等慢计算 → 最后才除一次 l</strong>。max、exp、求和、缩放只能在 CUDA Core 上做，每个 FLOP 慢约 16 倍（exp 还要用 SFU）。按 d = 64 粗算，S 每个元素的矩阵乘约 256 FLOP，非矩阵乘约 5～10 FLOP，后者 FLOPs 只占约 3%，耗时却可能达到前者的 30～60%。FA1 每块都把 O"乘回 l_old、再除以 l_new"，FA2 中间只存不归一化的 acc，整行只除一次。</li>
@@ -793,14 +793,14 @@ draw();
           </tbody>
         </table></div>
         <p>每个线程做的事：搬 K、V 时搬自己那一份（一块 64×64 FP16 共 8 KB，128 个线程每人约 64 字节，4 次 16 字节的 <code>cp.async</code>），然后 <code>__syncthreads()</code>；S = QKᵀ 和 acc += PV 由整个 warp 一起发 <code>mma</code>；行最大值先在自己的 16 个数里找，再和同一行的另外 3 个线程用 <code>__shfl_xor</code> 合并，行和同理；最后自己的 acc 片段除以 l 写回。</p>
-        <p>"一个线程负责一行"是教学版的简化，真正的 FA2 不是这样。块大小（128 行 Q、64 行 K/V）受寄存器和 shared memory 限制，d = 128 时要更小——和 GEMM 里选 BM、BN、BK 是同一个权衡。</p>
+        <p>第 3 章的 v1（一个线程一行）和第 4 章的 v2（FP32 4×4 寄存器分块）都是在 CUDA core 上还原思路；真正的 Tensor Core 版 FA2 按 <code>mma</code> 指令格式把一行切给 4 个线程。块大小（128 行 Q、64 行 K/V）受寄存器和 shared memory 限制，d = 128 时要更小——和 GEMM 里选 BM、BN、BK 是同一个权衡。</p>
         </section>
         <section class="sub" id="m16-s4"><h4 class="subt">对照 PyTorch 代码</h4>
         <p><code>q_proj</code> 是 hidden × hidden 的 GEMM（[4096×768] × [768×768] 约 4.8 GFLOP，强度约 350，受算力限制）；<code>reshape(b, s, heads, d).transpose(1, 2)</code> 只改 shape 和 stride、不搬数据，把 [b, heads] 当成 batch，每个 (b, head) 是一道独立的题，到 kernel 里对应 grid 的一维；输出的 <code>transpose(1,2).reshape</code> 内存不连续，会真拷一次。</p>
         <p><code>F.scaled_dot_product_attention</code> 只是入口，背后三个后端：FLASH（要求 fp16 / bf16、head_dim ≤ 256、sm80 及以上，本质是 FA2）、EFFICIENT（可以 fp32）、MATH（朴素版，N×N 写进显存）。</p>
         <p>fp32 输入用不上 Flash，可以用 <code>with sdpa_kernel(SDPBackend.FLASH_ATTENTION):</code> 强制，不满足条件会直接报错。Orin（sm_87）的 Jetson 版 PyTorch 有没有编进 Flash 后端没确认。</p>
         <p><strong>加 KV cache 后的坑</strong>：decode 时 q 是 [b, H, 1, d]、k / v 是 [b, H, T, d]，PyTorch 的 <code>is_causal=True</code> 在长度不同时左上角对齐，1 个 query 只能看到第 0 个 key，<strong>结果错而且不报错</strong>；decode 应该用 <code>is_causal=False</code>，prefill 和 decode 混在一起时传显式 <code>attn_mask</code>。</p>
-        <p class="small muted">讲解时用 PyTorch 写了分块参考实现 <code>flash_attn_ref</code>（外层 Q 块、内层 K/V 块、causal 时对角线以上整块跳过、只在对角块上加 mask），说明结构和 kernel 的对应关系；这段代码没有实际运行。朴素版和 Flash 后端的实测对比（s = 1K / 4K / 8K 的耗时和峰值显存）还没做。</p>
+        <p class="small muted">PyTorch 分块参考实现 <code>flash_attn_ref</code> 的思路是外层遍历 Q 块、内层遍历 K/V 块、causal 时对角线以上整块跳过、只在对角块上加 mask，用来对照 kernel 结构（未实际运行）。朴素版和 Flash 后端的实测对比（s = 1K / 4K / 8K 的耗时和峰值显存）还没做。</p>
         </section>
         <section class="sub" id="m16-s5"><h4 class="subt">后续版本</h4>
         <div class="tablewrap"><table>

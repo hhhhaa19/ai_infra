@@ -65,14 +65,14 @@
       <h2>面试要求怎么看</h2>
       <p>每个模块在「自测」前加了一块「面试要求」，按推理优化 / 端侧部署 / CUDA 算子方向常见的面试内容分三档：<strong>必须会</strong> = 不看资料能当场讲清或写出来，答不上来基本会被判定为"没真正做过"；<strong>应该会</strong> = 能讲清原理、写出关键片段、结合自己的项目举例；<strong>加分</strong> = 知道是什么、解决什么问题，能说出思路。各模块的「高频问题」并进了自测。档位是按这类岗位常见面试内容整理的经验判断，具体公司会有差异。</p>
       <p><strong>通用原则</strong>：面试官最常问的不是"这是什么"，而是"你为什么这么做、你怎么知道它有效、数字是多少"。每个模块都准备一个<strong>自己做过的具体例子 + 一个数字</strong>。</p>
-      <h4>另外一定会考、但不在这些模块里的</h4>
+      <h4>面试高频与项目准备</h4>
       <ul class="plain">
-        <li><strong>手写 CUDA 题</strong>：reduction、softmax（含 online softmax）、transpose（shared memory + 避免 bank conflict）、GEMM 分块、scan、LayerNorm / RMSNorm。</li>
-        <li><strong>Attention / FlashAttention</strong>：标准 attention 的计算和显存、FlashAttention 的分块 + online softmax、为什么能省显存访问（讲解见<a href="#m16">模块 16</a>）。</li>
-        <li><strong>LLM 推理系统</strong>：KV cache、PagedAttention、continuous batching、prefill / decode 分离（vLLM / SGLang 的核心概念）。</li>
+        <li><strong>手写 CUDA 题</strong>：reduction、softmax（含 online softmax）、transpose（shared memory + 避免 bank conflict）、GEMM 分块、scan、LayerNorm / RMSNorm（对应<a href="#rmsnorm">RMSNorm</a>、<a href="#m11">模块 11</a>、<a href="#m12">12</a>、<a href="#m14">14</a>、<a href="#m15">15</a>）。</li>
+        <li><strong>Attention / FlashAttention</strong>：标准 attention 的计算和显存、FlashAttention 分块 + online softmax、手写 FP32 v1–v4r 以及 Tensor Core 版演进（见<a href="#m16">模块 16</a>）。</li>
+        <li><strong>LLM 推理系统</strong>：KV cache、PagedAttention（见<a href="#m13">模块 13</a>）、continuous batching、prefill / decode 分离（vLLM / SGLang 的核心概念），以及推理数值不确定性（见<a href="#m17">模块 17</a>）。</li>
         <li><strong>算法题</strong>：LeetCode Hot 100，每天 1～2 题。</li>
-        <li><strong>八股</strong>：操作系统（进程 / 线程、虚拟内存、页表）、计算机组成（缓存、流水线）、C++（见模块 3）。</li>
-        <li><strong>项目讲述</strong>：RMSNorm 和 ACT 两个项目，各准备一个 2 分钟版本和一个 10 分钟版本，每个都要有"问题 → 做法 → 数字 → 局限"。</li>
+        <li><strong>八股</strong>：操作系统（进程 / 线程、虚拟内存、页表）、计算机组成（缓存、流水线）、C++（见<a href="#m3">模块 3</a>）。</li>
+        <li><strong>项目讲述</strong>：算子（RMSNorm / GEMM / Attention）、部署（ACT / SmolVLA）与通信（FAST）各准备一个 2 分钟版本和一个 10 分钟版本，每个都要有"问题 → 做法 → 数字 → 局限"。</li>
       </ul>
     </div>
   </section>
