@@ -30,11 +30,11 @@ All agents run on the Mac; code is edited only in the Mac worktree, never direct
 1. **Test uncommitted work remotely** by copying the source tree to a per-line scratch dir, then build/run there:
    ```bash
    # <line> = kernels | deploy | research ; run from the worktree root
-   rsync -a --delete --exclude .git --exclude 'build*' ./ orin:~/scratch/<line>/
-   ssh -o BatchMode=yes orin 'cd ~/scratch/<line> && export PATH=/usr/local/cuda/bin:$PATH && <build + run>'
+   rsync -a --delete --exclude .git --exclude '/build-*/' --exclude '/build/' ./ orin:scratch/<line>/
+   ssh -o BatchMode=yes orin 'bash -lc "cd ~/scratch/<line> && export PATH=/usr/local/cuda/bin:\$PATH && cmake -S . -B build-orin -DCMAKE_CUDA_ARCHITECTURES=87 -DCMAKE_BUILD_TYPE=Release && cmake --build build-orin --target <target> -j6"'
    # Quest: same with host `quest` and ~/scratch/<line>; GPU runs need an approved srun
    ```
-   Engines/ONNX on Orin stay in `~/edge_inference/ai_infra/build-onnx/` — point to them by absolute path, don't copy them.
+   Engines/ONNX (`build-onnx/`) and data (`data/`) stay in `~/edge_inference/ai_infra/` on Orin and are gitignored — don't copy them. Run test binaries from there, e.g. `cd ~/edge_inference/ai_infra && ~/scratch/deploy/build-orin/vla_infer build-onnx/vla/prefix_fp16nr.engine build-onnx/vla/denoise_fp16.engine data/vla`.
 2. **When it passes:** commit in the worktree (no AI attribution) → merge into `main` on the Mac → the user pushes.
 3. **Update remotes:** `ssh orin 'cd ~/edge_inference/ai_infra && git pull --ff-only'` and `ssh quest 'cd ~/tensorrt_infer && git pull --ff-only'`. Never commit on Orin/Quest; if `pull --ff-only` fails, stop and tell the user.
 4. **Read-only checks** (nvidia-smi, logs, `ls`) can be run over ssh directly.
