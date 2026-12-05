@@ -13,7 +13,7 @@ Hand-written CUDA operators (`src/<op>/`, each with a bench) and edge deployment
 1. **No Slurm job without the user's explicit yes, every time.** Show the exact `srun`/`sbatch`/`salloc` command, wait for approval. Each re-run is asked again.
 2. **Quest login nodes stay light.** No `find /`, no recursive `du`/`grep` over `/` or `/projects`, no model loading / torch inference / big installs there (even CPU-only). Compiling one file is OK. Clean up leftover processes after an interrupted command. Use `COPYFILE_DISABLE=1 tar` when sending files to remote.
 3. **Never `pip install` into the shared Quest conda env** (`aiIfa`). Ask before downloading models/datasets.
-4. **Commits: no AI attribution.** No `Co-Authored-By`, no "Generated with" lines. The user pushes, and runs anything needing sudo (`jetson_clocks`, `ncu` on Orin).
+4. **Commits: no AI attribution.** No `Co-Authored-By`, no "Generated with" lines. The user pushes, and runs anything needing sudo (`jetson_clocks`, `ncu` on Orin). One exception: the learning-site agent pushes its own `site/`-only commits to `main` itself, following `~/Documents/AI infra/private/site/SITE.md` (never `--force`; if the commits to be pushed touch anything outside `site/`, it stops and the user pushes).
 5. **New scripts / tools / APIs: explain first and get an OK.** Prefer the user's own C++ TensorRT code over new frameworks.
 6. **Never enter credentials** of any kind.
 7. **Write only your own status file** (`status/<line>.md`) when you finish a step. `PLAN.md` is edited only by the user or the weekly planning session.
