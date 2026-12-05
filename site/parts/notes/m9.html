@@ -189,7 +189,7 @@ PyTorch load()：生成 build.ninja（要和已装 torch 完全一致的编译�
         <p>RmsNorm 是个例外：engine 里<strong>没有我们的 CUDA 代码</strong>，只记下 plugin 的类型名、版本和 <code>serialize</code> 写的 4 字节 eps，kernel 还在 <code>.so</code> 里。所以运行时必须加载同一个 <code>.so</code>，反序列化时才能靠 creator 的 <code>deserializePlugin</code> 把 plugin 重建出来，没加载就会失败。</p>
         </section>
         <section class="sub"><h4 class="subt">建 engine 与验证的工具</h4>
-        <p>这次实际用的是 <code>trtexec</code> 和 <code>trt_check.py</code>，没有用你自己的 C++。三者的区别是：</p>
+        <p>部署工具链中各程序的分工如下（<code>trtexec</code>、<code>trt_check.py</code> 与 C++ 入口 <code>src/tensorrt_intro</code> 的区别）：</p>
         <div class="tablewrap"><table>
           <thead><tr><th></th><th>trtexec（TensorRT 自带）</th><th>trt_check.py（Python 检查脚本）</th><th>你自己的 C++（src/tensorrt_intro）</th></tr></thead>
           <tbody>
@@ -203,7 +203,7 @@ PyTorch load()：生成 build.ninja（要和已装 torch 完全一致的编译�
         <p><code>trtexec</code> 回答"跑多快"，用随机输入，不检查结果对不对；<code>trt_check.py</code> 回答"算得对不对"，并用和 PyTorch 相同的方法计时。Python 的 tensorrt 包和 C++ 接口底层是同一个 libnvinfer，函数一一对应（<code>deserialize_cuda_engine</code> ↔ <code>deserializeCudaEngine</code>、<code>execute_async_v3</code> ↔ <code>enqueueV3</code>）。</p>
         <p>trt_check.py 借 PyTorch 分配显存、比误差、录 CUDA Graph，只是为了测试方便，真正部署通常用 C++。</p>
         <p>trtexec 要公平对比，需要加 <code>--noTF32</code>（TensorRT 默认允许 TF32，PyTorch 默认关）、<code>--noDataTransfers</code>、<code>--useSpinWait</code>；另跑一次 <code>--useCudaGraph</code>；用 <code>--profilingVerbosity=detailed --exportLayerInfo</code> 看融合结果。</p>
-        <p>把这次每一步实际用的东西列出来，就能看清 PyTorch 只在哪里出现：只有第 3、5 步用到 PyTorch，engine 建好后推理本身完全不需要它。</p>
+        <p>按步骤梳理各阶段的工具与产出，可见 PyTorch 只出现在导出（3）和精度对照（5），engine 建好后推理阶段完全脱离 PyTorch：</p>
         <div class="tablewrap"><table>
           <thead><tr><th>步骤</th><th>用什么</th><th>文件</th><th>语言</th></tr></thead>
           <tbody>
@@ -214,7 +214,7 @@ PyTorch load()：生成 build.ninja（要和已装 torch 完全一致的编译�
             <tr><td>5. 查正确性、同方法计时</td><td>TensorRT Python 接口，PyTorch 准备数据和计时</td><td class="mono">trt_check.py</td><td>Python</td></tr>
           </tbody>
         </table></div>
-        <p>第 4、5 步的时间分别怎么来的？这次都没有用 ncu 或 CPU 时钟。ncu 看单个 kernel 内部的读写字节、带宽、缓存命中，默认冷缓存、基础频率，还会 replay，不适合测实际耗时；<code>enqueue</code> 提交后马上返回，只测 CPU 这一段看不到 GPU 实际运行的时间。</p>
+        <p>第 4、5 步的计时不使用 ncu 或 CPU 时钟，原因在于 ncu 会重放且默认冷缓存，不反映实际吞吐；而 <code>enqueue</code> 是异步提交，只测 CPU 耗时看不到 GPU 实际运行时间：</p>
         <div class="tablewrap"><table>
           <thead><tr><th>时间</th><th>怎么测</th><th>测的是什么</th></tr></thead>
           <tbody>
@@ -225,7 +225,7 @@ PyTorch load()：生成 build.ninja（要和已装 torch 完全一致的编译�
           </tbody>
         </table></div>
         <p>两种方法能对上：同一个 eager engine，trtexec 和 trt_check.py 在 b1 是 1.309 / 1.311 ms，b8 是 8.882 / 9.030 ms，prefill 是 14.790 / 14.789 ms。</p>
-        <p>改用自己的 C++ 程序还要做三件事（还没做）：① 链接 plugin 或用 <code>dlopen</code> 加载；② <code>createNetworkV2(0U)</code> 在 TensorRT 8.5 是隐式 batch，ONNX parser 不支持，要传显式 batch 标志（原代码是在 Quest 的 TensorRT 10 上写的）；③ 用 <code>clearFlag(kTF32)</code> / <code>setFlag(kFP16)</code> 设置精度。</p>
+        <p>若改用自研 C++ 程序（<code>build_engine.cpp</code> / <code>infer_async.cpp</code>）接管 plugin，还需补充三点改造（未实现）：① 链接 plugin 或用 <code>dlopen</code> 加载；② <code>createNetworkV2(0U)</code> 在 TensorRT 8.5 是隐式 batch，ONNX parser 不支持，要传显式 batch 标志（原代码按 Quest 上的 TensorRT 10 编写）；③ 用 <code>clearFlag(kTF32)</code> / <code>setFlag(kFP16)</code> 设置精度。</p>
         <p>另外 <code>infer_async.cpp</code> 为 ResNet 写死了形状和路径，要改成从 <code>getTensorShape()</code> 读。</p>
         </section>
         <section class="sub"><h4 class="subt">三份代码逐段读</h4>
@@ -233,7 +233,7 @@ PyTorch load()：生成 build.ninja（要和已装 torch 完全一致的编译�
           <thead><tr><th>文件</th><th>类型</th><th>输入 → 产出</th><th>什么时候用</th></tr></thead>
           <tbody>
             <tr><td class="mono">src/llama/export_onnx.py</td><td>Python 脚本</td><td>PyTorch 模型 → .onnx + io_*.pt（标准答案）</td><td>导出阶段，需要 PyTorch</td></tr>
-            <tr><td class="mono">src/tensorrt_intro/build_engine.cpp</td><td>C++ 程序</td><td>.onnx → .engine</td><td>建 engine，这次实际用的是 trtexec，还没改成支持 plugin</td></tr>
+            <tr><td class="mono">src/tensorrt_intro/build_engine.cpp</td><td>C++ 程序</td><td>.onnx → .engine</td><td>建 engine（标准流程用 trtexec 完成；该入口尚未补 plugin 支持）</td></tr>
             <tr><td class="mono">src/llama/trt_check.py</td><td>Python 脚本</td><td>.engine + io_*.pt → 误差和时间</td><td>验证阶段，不建 engine，只加载</td></tr>
           </tbody>
         </table></div>
@@ -322,7 +322,7 @@ runtime = trt.Runtime(logger)                                # 建 engine 用 Bu
             <tr><td>kernel</td><td>GPU 上真正运行的代码</td><td>按形状选版本启动</td></tr>
           </tbody>
         </table></div>
-        <p>TensorRT 这条线目前没有用融合算子：<code>RmsNorm</code> 只做 norm，第二个残差 Add 变成了独立的 <code>/Add_1</code>，第一个被包进 attention 那段 Myelin。要用融合版需要三件事：导出时把 Add + RmsNorm 合成一个新节点、写调用 <code>launchFusedAddRMSNorm</code> 的新 plugin、重建 engine。当时判断收益很小（预计，没实测）。</p>
+        <p>TensorRT 流程中未采用融合算子：<code>RmsNorm</code> 只做 norm，第二个残差 Add 变成了独立的 <code>/Add_1</code>，第一个被包进 attention 那段 Myelin。若做融合版需要三件事：导出时把 Add + RmsNorm 合成新节点、写调用 <code>launchFusedAddRMSNorm</code> 的新 plugin、重建 engine（预计收益很小，未实测）。</p>
         <p>接着是导出时的翻译规则。导出器遇到 <code>ai_infra::rms_norm</code>，要有人告诉它写成哪个 ONNX 节点。老导出器用 symbolic，新导出器（<code>dynamo=True</code>）用转换表，<strong>只换写法，不改结果</strong>：</p>
 <pre><code>【现在：symbolic（Orin，torch 2.1）】
 register_custom_op_symbolic("ai_infra::rms_norm", rms_norm_symbolic, 17)
@@ -373,13 +373,13 @@ torch.onnx.export(layer, (x,), path, dynamo=True,
             <tr><td>第二步</td><td>ours</td><td>要改：<code>kernels.cu</code> 读写 half、累加用 float；<code>launch.cuh</code> 选 FP16 版；<code>plugin.cu</code> 支持 kHALF</td><td>让我们的算子真正支持 FP16</td></tr>
           </tbody>
         </table></div>
-        <p>累加不用 half，是因为 FP16 范围和精度有限，2048 个元素求和容易出问题。先不碰 kernel，是为了一次只变一个变量。</p>
-        <p>b8 的教训是：我们能控制自己的算子，但矩阵乘这类大头由 TensorRT 选，而且核心闭源。不能改编译器时，至少要能证明问题在哪（<code>--exportLayerInfo</code>、<code>--dumpProfile</code>、nsys）。可以按这个顺序处理：① 先验证原因，用 FP16 或开 TF32 重建，看 kernel 和时间变不变；② 调整模型结构，比如改 ONNX 图、切分节点，影响 Myelin 怎么分组；③ 换 TensorRT 版本或平台比较；④ 某个矩阵乘特别值得时自己写 plugin；⑤ 换运行时对照，比如 ONNX Runtime。另外，之前 b8 变快恰好是 plugin 切开了 Myelin，不是主动设计，不能当成稳定方法。</p>
+        <p>累加不用 half，是因为 FP16 范围和精度有限，2048 个元素求和容易出问题。第一步先不改 kernel，是为了控制单变量，先看纯 FP16 基线。</p>
+        <p>b8 的教训是：我们能控制自己的算子，但矩阵乘这类大头由 TensorRT 选，而且核心闭源。不能改编译器时，至少要能证明问题在哪（<code>--exportLayerInfo</code>、<code>--dumpProfile</code>、nsys）。可以按这个顺序排查：① 先验证原因，用 FP16 或开 TF32 重建，看 kernel 和时间变不变；② 调整模型结构，比如改 ONNX 图、切分节点，影响 Myelin 怎么分组；③ 换 TensorRT 版本或平台比较；④ 某个矩阵乘特别值得时自己写 plugin；⑤ 换运行时对照，比如 ONNX Runtime。此前 b8 变快恰好是 plugin 切开了 Myelin，属于副作用而非稳定策略。</p>
         </section>
         <section class="sub" id="fp16"><h4 class="subt">FP16 基线实测</h4>
         <p><strong>要回答的问题</strong>：FP32 + 禁 TF32 时，eager engine 的 decode b8 要 8.92 ms，比 PyTorch eager 的 1.80 ms 还慢，推测是 Myelin 给 M=8 的矩阵乘挑了慢 kernel。按上一节"FP16 分两步"的第一步，只用现有的 eager ONNX、不改 kernel，看 FP16 快多少、矩阵乘 kernel 变没变。</p>
-        <p><strong>开 <code>--fp16</code> 改的是什么</strong>：代码和 ONNX 文件都不改，改的只是 TensorRT 建 engine 时允许用的精度，所以变化全在 engine 里面。① 每层的候选实现里多了 FP16 版本，TensorRT 照样逐层实测，哪个快、能用就选哪个，不是强制所有层都变 FP16；② 选了 FP16 实现的层，权重会被转成 FP16 存进 engine，这次三个 engine 都是 99 MB；③ FP32 + <code>--noTF32</code> 时矩阵乘不能用 Tensor Core，开 FP16 后可以；④ 相邻层都是 FP16 时中间结果也是 FP16，读写减半，前后精度不同的地方 TensorRT 会插格式转换层，转换太多会抵消收益；⑤ ONNX 的输入 <code>x</code> 和输出 <code>out</code> 是 FP32，不额外设置时 engine 对外仍收发 FP32，只在内部转换，所以 <code>trt_check.py</code> 和以后的 C++ 程序不用改接口。</p>
-        <p>要让接口也变成 FP16，得加 <code>--inputIOFormats=fp16:chw --outputIOFormats=fp16:chw</code>，这次没加。<code>--noTF32</code> 管的是仍保留 FP32 的那些层，保证它们和 FP32 基线条件一致。</p>
+        <p><strong>开 <code>--fp16</code> 改的是什么</strong>：代码和 ONNX 文件都不改，改的只是 TensorRT 建 engine 时允许用的精度，变化全在 engine 内部。① 每层的候选实现里多了 FP16 版本，TensorRT 逐层实测挑最快的，而非强制全层 FP16；② 选了 FP16 实现的层，权重转成 FP16 存进 engine（三个 engine 均降为 99 MB）；③ FP32 + <code>--noTF32</code> 时矩阵乘不能用 Tensor Core，开 FP16 后可以；④ 相邻层都是 FP16 时中间结果也是 FP16，读写减半，精度切换边界 TensorRT 会插格式转换层，转换太多会抵消收益；⑤ ONNX 的输入 <code>x</code> 和输出 <code>out</code> 是 FP32，不额外设置时 engine 对外仍收发 FP32，只在内部转换，外部调用代码不用改接口。</p>
+        <p>若要让外部接口也用 FP16，需加 <code>--inputIOFormats=fp16:chw --outputIOFormats=fp16:chw</code>（此处保持 FP32 接口）。<code>--noTF32</code> 管的是仍保留 FP32 的层，保证与 FP32 基线条件一致。</p>
 <pre><code>同一个 eager ONNX（FP32 权重和计算图）
         ↓ trtexec --fp16 --noTF32
 每层在 FP16 / FP32 实现里实测挑选

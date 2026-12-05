@@ -2,7 +2,7 @@
       <div class="eyebrow">模块 7</div>
       <h2>PyTorch 接入、torch.compile 与端到端</h2>
       <p class="why"><strong>这一模块讲什么</strong>：前面解释了单个算子为什么快，这里回答下一个问题：把它用进真实工程以后，完整模型有没有变快？顺序是：先搭出 decoder layer，理解 prefill 和 decode，再看测量结果；然后解释融合和 compile，最后把算子正式注册进 PyTorch，并排查 graph break。</p>
-      <p class="small muted">文件位置：<code>rmsnorm_ext.cu</code> → <code>src/rmsnorm/torch/ext.cu</code>，<code>rmsNormWarp.cu</code> → <code>src/rmsnorm/kernels.cu</code>。下面保留的旧名字是当时的记录。</p>
+      <p class="small muted">文件位置：扩展实现在 <code>src/rmsnorm/torch/ext.cu</code>，kernel 在 <code>src/rmsnorm/kernels.cu</code>（部分示意沿用早期文件名 <code>rmsnorm_ext.cu</code> / <code>rmsNormWarp.cu</code>）。</p>
       <div class="blk ch" id="m7-ch1"><h3><span class="chn">1</span>PyTorch 与模型</h3>
         <section class="sub"><h4 class="subt">PyTorch 基础</h4>
         <p>写 decoder layer 之前，先要会用几个基础语法。<code>nn.Parameter</code> 把张量登记成模型参数，这样 <code>.cuda()</code> 和 <code>state_dict()</code> 才会带上它。<code>nn.Linear</code> 会自动创建 weight，形状是 [输出, 输入]。</p>
@@ -230,13 +230,13 @@ rms_norm_op()(x, self.weight, self.eps)   # 第一个括号拿到算子，第二
         <p>两条路共用 <code>kernels.cu</code> 和 <code>launch.cuh</code> 的源码，但各自编译出不同的 <code>.so</code>。<code>load()</code> 用 ninja，是因为 <code>.so</code> 必须和当前 PyTorch 的编译参数一致，这些参数由 PyTorch 自己生成，不用我们写 <code>CMakeLists.txt</code>。</p>
         </section>
         <section class="sub"><h4 class="subt">排查 graph break</h4>
-        <p>注册之后，<code>graph_breaks.txt</code> 里还是显示 ours 被切成两段。这次排查的思路是：先确定问题在哪一层，再提出假设、验证，最后看实际影响。</p>
+        <p>注册之后，<code>graph_breaks.txt</code> 里仍显示 ours 被切成两段。排查思路是：先确定问题在哪一层，再提出假设、验证，最后评估实际影响。</p>
         <ol class="plain">
           <li><strong>现象</strong>：Quest 的 <code>graph_breaks.txt</code> 里 <code>impl=eager: graphs=1 graph_breaks=0 ops=20</code>，<code>impl=ours: graphs=2 graph_breaks=1 ops=14</code>，没有写原因。</li>
           <li><strong>先定层次</strong>：graph_breaks.txt 是 <code>torch._dynamo.explain</code> 输出的，explain 只做抓图，不涉及 CUDA Graph；不带 CUDA Graph 的 compile+ours 也是 2 段。所以是 Dynamo 层的问题。</li>
           <li><strong>假设</strong>：<code>rms_norm_op()</code> 第一次调用才执行 <code>load_rmsnorm()</code>，里面读文件、算哈希、调 ninja、加载 .so，都不是张量运算，Dynamo 画不进图，只能切断（前面算图 1，这段交给普通 Python，后面重开图 2）。不是"失败"：程序照样跑、结果照样对；真找不到算子会直接报错。</li>
           <li><strong>验证</strong>：在 Orin 上（Dynamo 可用，不占 Quest）同一进程里 explain 跑两次：第 1 次（扩展未加载）graphs=2，第 2 次（已加载）graphs=1。Orin torch 2.1 用旧版 explain 调用方式。</li>
-          <li><strong>影响范围</strong>：compile_layer.py 里第一次用到 ours 的是 explain，它顺带把扩展加载好了；之后计时的 compile+ours 抓图时已经加载，不会切断。所以之前"切断让 compile+ours 更慢、cg 要录两段"的说法不成立，已更正。</li>
+          <li><strong>影响范围</strong>：<code>compile_layer.py</code> 里首次调用 ours 的是 explain，它顺带完成了扩展加载；后续计时的 compile+ours 抓图时已加载完毕，不会切断。因此"切断导致 compile+ours 变慢、cg 录两段"的推断不成立。</li>
           <li><strong>修法</strong>：在 <code>RMSNorm.__init__</code> 里 <code>if impl == "ours": rms_norm_op()</code>，先注册、再 compile、最后调用。新进程第 1 次 explain 就是 graphs=1；Quest 重跑耗时不变。</li>
         </ol>
         </section>

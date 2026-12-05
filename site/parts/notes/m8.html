@@ -87,10 +87,10 @@ buf17 = buf10; triton_poi_fused__unsafe_view_add_3.run(buf17, x, buf16)    # out
         <p>kernel 名是 <code>triton_&lt;类型&gt;_fused_&lt;被合并的操作&gt;</code>：red 是规约，poi 是逐元素。注释里的 <code>Original ATen: [aten.pow, aten.mean, …]</code> 就是第 3 步翻译出的算子。</p>
         <p>融合 kernel 是<strong>两遍循环</strong>：第 1 遍读 x、attn_out 求平方和，第 2 遍再读一次，<code>eviction_policy='evict_last'</code> 让数据留在缓存。我们把数据存在寄存器里只读一次，所以当时变慢的原因不在读写量。</p>
         <p><code>.json</code> 里两个 RMSNorm kernel 都是 <code>num_warps=16</code>（每行 512 线程）；<code>triton_meta</code> 里 <code>tt.divisibility 16</code> 表示指针 16 字节对齐，于是自动生成 128 位读取。</p>
-        <p>这里有一个教训：我最初说"融合 kernel 写出 h 和 norm2(h)"，后来又说"h 要写回一次"，读代码后发现两种都不对，它根本不写 h。<strong>没读代码前的推断要标明是推断。</strong></p>
+        <p>易错：不要凭猜测认为融合 kernel 会写回中间结果 h；实读生成代码可知，Inductor 融合 kernel 不写 h，而是用 x + attn_out + mlp_out 重算。<strong>未读代码前的推断应明确标明为推断。</strong></p>
         </section>
         <section class="sub"><h4 class="subt">查看 FX 图和 ONNX 节点</h4>
-        <p>先分清两个词。FX 是图的<strong>数据结构</strong>，用节点和连接表示计算；aten 是图里节点的<strong>层级</strong>，也就是 PyTorch 底层算子。所以 FX 图不一定都是 aten 层：Dynamo 抓到的图是较高层的 torch 调用（<code>torch.nn.functional.silu</code>），AOTAutograd 之后才是 aten（<code>torch.ops.aten.silu.default</code>）。不用加新工具，PyTorch 自带日志开关（下面这些命令是讲解用法，没有实际运行过）：</p>
+        <p>先分清两个词。FX 是图的<strong>数据结构</strong>，用节点和连接表示计算；aten 是图里节点的<strong>层级</strong>，也就是 PyTorch 底层算子。所以 FX 图不一定都是 aten 层：Dynamo 抓到的图是较高层的 torch 调用（<code>torch.nn.functional.silu</code>），AOTAutograd 之后才是 aten（<code>torch.ops.aten.silu.default</code>）。无需新工具，可用 PyTorch 自带日志开关查看各阶段图（按需开启）：</p>
 <pre><code>TORCH_LOGS="graph_code,aot_graphs" python src/llama/compile_layer.py &lt;报告目录&gt;
   graph_code    Dynamo 抓到的图，还是较高层的 torch 调用
   aot_graphs    AOTAutograd 之后的图，已拆成 aten 算子
@@ -208,10 +208,10 @@ n=2048、行少（512 线程）：每线程正好 1 个 float4；行多（256 �
         <p>怎么确认生效？用 <code>nvcc -cubin</code> 实例化两个模板，<code>cuobjdump -sass</code> 里出现 <code>LDG.E.128</code> / <code>STG.E.128</code>，条数和预期一致（<code>rmsNormVec4&lt;512,1&gt;</code> 读 x、w 各 1 条；<code>fused&lt;128,4&gt;</code> 读 8 + 4 条、写 1 + 8 条）。512 线程 × 1 个 float4，和 Triton 的 num_warps=16、每线程 4 个元素是同一个切法。</p>
         <p>这和之前的对齐研究是一类问题：n 不是 32 的倍数时，每个请求从 4 个 sector 变 4.4 个。<strong>对齐决定一次能读多宽。</strong></p>
         </section>
-        <section class="sub"><h4 class="subt">五次整层对照</h4>
-        <p>前面每一步优化，都能在这张表里看到效果：</p>
+        <section class="sub"><h4 class="subt">五版演进整层对照</h4>
+        <p>每一步优化在 decode b1 整层上的收益（A100，μs）：</p>
         <div class="tablewrap"><table>
-          <thead><tr><th>写法（kernel 数）</th><th class="num">5560409<br>首次</th><th class="num">5649580<br>修好加载</th><th class="num">5663117<br>+ fused</th><th class="num">5699285<br>+ 按行数分档</th><th class="num">5705706<br>+ float4</th></tr></thead>
+          <thead><tr><th>写法（kernel 数）</th><th class="num">基础扩展</th><th class="num">修好加载</th><th class="num">+ fused</th><th class="num">+ 按行数分档</th><th class="num">+ float4</th></tr></thead>
           <tbody>
             <tr><td>eager（26）</td><td class="num">487.7</td><td class="num">499.3</td><td class="num">481.4</td><td class="num">519.8</td><td class="num">520.2</td></tr>
             <tr><td>eager+ours（16）</td><td class="num">346.5</td><td class="num">356.5</td><td class="num">342.1</td><td class="num">371.7</td><td class="num">374.3</td></tr>
@@ -227,7 +227,7 @@ n=2048、行少（512 线程）：每线程正好 1 个 float4；行多（256 �
         </table></div>
         <p>一条线读下来：只换 RMSNorm 时，compile 下变慢（少一次融合）；fused 把 kernel 数追平，但 GPU 还多 26 μs；按行数分档后 GPU 差 5 μs；float4 后差 1.6 μs。CUDA Graph 那一行最接近生产中的 decode：230.7 → 216.9 → 212.4，对比 211.2。</p>
         <p>compile（不带 CUDA Graph）那一行一直差约 34 μs，而 GPU 已经追平，说明剩下的是调用自定义算子的 CPU 开销（推测是完整 <code>torch.ops</code> 路径和 Inductor 轻量 launcher 的差别，未验证）。</p>
-        <p>读表时要注意：不同作业分到的节点 CPU 快慢不同（eager 481～520），所以只比较同一列里的相对值。compile_cg 几乎不依赖 CPU，每次都在 211 左右。最后一次 decode b8：compile_cg 395.0、cg+fused 395.2、eager+fused 410.4（compile 412.5）；prefill 9 种写法 3604～3678。</p>
+        <p>读表注意：不同轮次测试的节点 CPU 主频存在差异（eager 481～520 μs），应横向比较同一列内的相对差距；<code>compile_cg</code> 基本不依赖 CPU，稳定在 211 μs 左右。decode b8 下，<code>compile_cg</code> 395.0、<code>cg+fused</code> 395.2、<code>eager+fused</code> 410.4（<code>compile</code> 412.5）；prefill 各写法在 3604～3678 μs。</p>
         </section>
         <section class="sub"><h4 class="subt">观测方法</h4>
         <div class="tablewrap"><table>
