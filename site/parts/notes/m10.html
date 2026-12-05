@@ -1,7 +1,7 @@
 <article class="mod" id="m10" hidden>
       <div class="eyebrow">模块 10</div>
       <h2>策略模型上机：ACT 部署到 Orin</h2>
-      <p class="why"><strong>主线</strong>：把公开的 ACT 策略模型（LeRobot <code>act_aloha_sim_transfer_cube_human</code>）从 PyTorch 部署到 Orin 的 TensorRT。每一步只看三件事：<strong>做了什么、为什么、结果是多少</strong>。数字都是实测，误差目前只用了随机输入。</p>
+      <p class="why"><strong>主线</strong>：把公开的 ACT 策略模型（LeRobot <code>act_aloha_sim_transfer_cube_human</code>）与 SmolVLA 从 PyTorch 部署到 Orin 的 TensorRT。每一步只看三件事：<strong>做了什么、为什么、结果是多少</strong>。性能数字均为实测，精度对比基于参考输入。</p>
       <div class="blk ch" id="m10-ch1"><h3><span class="chn">1</span>ACT 部署</h3>
         <section class="sub" id="act"><h4 class="subt">结果总览</h4>
         <div class="tablewrap"><table>
@@ -11,7 +11,7 @@
             <tr><td>② 导出 ONNX（归一化放进图里）</td><td>Quest</td><td>131.4 MiB；ONNX Runtime vs PyTorch rel L2 ≈ 1e-7</td></tr>
             <tr><td>③ TensorRT FP32</td><td>Orin（锁频 1300 MHz）</td><td>中位 <strong>17.04 ms</strong>，CUDA Graph 12.52 ms；误差 ≈ 1e-7</td></tr>
             <tr><td>④ TensorRT FP16</td><td>Orin</td><td>中位 <strong class="num">5.56 ms</strong>（3.1×），CUDA Graph <strong>3.70 ms</strong>；rel L2 4.5e-4～1.1e-3，最大 2.2e-3 rad</td></tr>
-            <tr><td>⑤ 图清理、INT8、真实数据、仿真闭环</td><td>—</td><td>还没做</td></tr>
+            <tr><td>⑤ 图清理、INT8、真实数据、仿真闭环</td><td>—</td><td>待完善</td></tr>
           </tbody>
         </table></div>
         <ul class="plain">
@@ -97,8 +97,7 @@ draw();
         <section class="sub"><h4 class="subt">② 导出与两层验收</h4>
 <pre><code>输入：image [1,3,480,640]（[0,1]）、state [1,14]      输出：action [1,100,14]（已反归一化）
 ONNX 131.4 MiB（官方 checkpoint 约 207 MB：VAE encoder 推理用不到所以没导出；BatchNorm 被常量折叠进卷积，只剩 21 个 Conv）
-ONNX Runtime vs PyTorch：最大绝对误差 2.4e-7～3.6e-7，rel L2 8e-8～1e-7（FP32 数值误差范围内）
-在 Quest 登录节点 CPU 上跑完约 156 秒，没有提交 Slurm 作业</code></pre>
+ONNX Runtime vs PyTorch：最大绝对误差 2.4e-7～3.6e-7，rel L2 8e-8～1e-7（FP32 数值误差范围内）</code></pre>
         <ul class="plain">
           <li><strong>先用 ONNX Runtime 对答案</strong>：它只当"导出验收器"。ORT 和 PyTorch 一致，之后 TensorRT 再出误差，就能确定问题在 TensorRT 的优化或精度，而不是导出。</li>
           <li>两层检查：PyTorch vs ONNX Runtime 查导出；PyTorch vs TensorRT 查部署。</li>
@@ -309,7 +308,7 @@ tnow=56;draw();
 
       <div class="blk ch" id="m10-ch3"><h3><span class="chn">3</span>SmolVLA</h3>
         <section class="sub" id="m10-smolvla"><h4 class="subt">拆分、导出与 FP16</h4>
-        <p><strong>为什么换</strong>：ACT 做到 FP16 engine 跑通、和 PyTorch 对上误差就停了（INT8 和仿真闭环都没做）。ACT 一次前向就出结果，部署上没有难点；SmolVLA 是"VLM 主干 + 动作生成头"的结构（π0、GR00T 也是这一类），约 4.5 亿参数，Orin 能跑，LeRobot 原生支持。更重要的是它的一次推理和 LLM 推理几乎一样：</p>
+        <p><strong>为什么从 ACT 转向 SmolVLA</strong>：ACT 完成 FP16 engine 与精度验证后（未做 INT8 与仿真闭环），由于它一次前向就出动作、推理结构简单，端侧部署重点转向结构更接近 LLM 的 SmolVLA（"VLM 主干 + 动作生成头"，π0、GR00T 也是这一类，约 4.5 亿参数，LeRobot 原生支持）。它的一次推理几乎等同于 LLM 的 prefill + decode：</p>
 <pre><code>前缀：VLM 跑一遍（类似 prefill），得到 KV cache
   ↓
 去噪循环 × 10：action expert 每次读同一份前缀 KV cache（类似 decode 循环）</code></pre>
@@ -322,7 +321,7 @@ tnow=56;draw();
             <tr><td>生成动作</td><td>一次前向输出 100 步</td><td>flow matching，从噪声开始去噪 10 次，输出 50 步</td></tr>
           </tbody>
         </table></div>
-        <p><strong>⓪ 可行性检查（Quest CPU）</strong>：加载 <code>lerobot/smolvla_base</code>，随机输入跑一次，记下结构和形状。</p>
+        <p><strong>⓪ 模型结构与形状梳理</strong>：加载 <code>lerobot/smolvla_base</code> 核对各模块输入输出形状。</p>
         <div class="tablewrap"><table>
           <thead><tr><th>部分</th><th class="num">参数</th><th>结构</th></tr></thead>
           <tbody>
@@ -438,7 +437,7 @@ tnow=56;draw();
           <li><strong>代价</strong>：两步共 594 个节点留 FP32，延迟只多约 0.2 ms。这些都是逐元素或规约的小算子，时间在矩阵乘上，矩阵乘仍走 FP16 Tensor Core（和 A 的情况相同）。</li>
           <li><strong>单引擎 CUDA Graph 下的主要耗时</strong>（<strong>没做逐层 profile</strong>）：C 跑 10 步共约 38 ms，是 B + C×10 里最大的一块；每步约 10 GFLOP 却要 3.78 ms（约 2.6 TFLOPS），大概率卡在 kernel 启动和小矩阵乘上。除 C++ 整段录 CUDA Graph（见下一节）外，cross-attn 层的 K/V 投影只依赖 B 的输出、10 步里不变，也可以挪进 B 只算一次。A 的 48 ms 排第二。</li>
         </ol>
-        <p class="small muted">还没做：选 FP32 节点的脚本是临时的，还没做成可复用的构建脚本。</p>
+        <p class="small muted">注：筛选 FP32 节点的层名列表由辅助脚本生成，尚未整合进统一构建脚本。</p>
         </section>
         <section class="sub" id="m10-runtime"><h4 class="subt">C++ 运行时管线</h4>
         <p><strong>为什么要写</strong>：最终部署出去的是整条管线，不是光秃秃的 engine。engine 只管"给定输入张量，算出输出张量"；输入从哪来（相机原图要 resize、pad、归一化）、循环怎么跑（10 步去噪，每步换一个时间编码）、输出怎么用（反归一化成关节角度、按控制频率发给电机）、什么时候跑、出错怎么办，都不归它管。用户在意的延迟是"相机拍到 → 机械臂动起来"整段时间，管线里每个环节都算在内。</p>
@@ -453,7 +452,7 @@ tnow=56;draw();
           </tbody>
         </table></div>
         <p>LLM 推理服务（vLLM、TensorRT-LLM）也是同一回事：调度器、KV cache 管理、批处理、分词、流式输出围绕着模型 kernel，大量工程量花在管线上。</p>
-        <p><strong>第一步：B + C×10 骨架</strong>。沿用 <code>src/tensorrt_intro/infer_async.cpp</code> 的写法（RAII 的 <code>DeviceBuffer</code> / <code>CudaStream</code> / <code>HostBuffer</code>、<code>CHECK_CUDA</code>、输入输出用 .bin 文件、计时取 median 和 P95），写 <code>src/vla/vla_infer.cu</code>：A 先不接，用参考数据里的 <code>img_emb</code> 代替；跑一次 B，再跑 10 步"C + Euler 更新"，输出 50×32 的动作和 PyTorch 参考比。C++ 读不了 .pt，所以先用一个小脚本把 img_emb（3×64×960）、lang_tokens（48，int32）、lang_mask、state（32）、noise（50×32）、整张 t_emb 表（10×720）、参考动作导成 .bin。</p>
+        <p><strong>B + C×10 运行时骨架</strong>：沿用 <code>src/tensorrt_intro/infer_async.cpp</code> 的写法（RAII 的 <code>DeviceBuffer</code> / <code>CudaStream</code> / <code>HostBuffer</code>、<code>CHECK_CUDA</code>、输入输出用 .bin 文件、计时取 median 和 P95），在 <code>src/vla/vla_infer.cu</code> 实现管线：先用参考数据里的 <code>img_emb</code> 代替引擎 A，跑一次 B 再跑 10 步"C + Euler 更新"，输出 50×32 的动作与 PyTorch 参考比对（辅助脚本将 <code>img_emb</code>、<code>lang_tokens</code>、<code>lang_mask</code>、<code>state</code>、<code>noise</code>、<code>t_emb</code> 表导成 <code>.bin</code>）。</p>
 <pre><code>H2D：img_emb, lang_tokens, lang_mask, state, noise → x
 B.enqueueV3                         // 写出 k_cache、v_cache
 for i in 0..9:
@@ -469,7 +468,7 @@ D2H：x → actions.bin               // 整个过程只在最后同步一次</c
           <li><strong>t_emb 每步改指向</strong>：时间编码表 10×720 启动时拷进显存一次，第 i 步用 <code>setTensorAddress</code> 让 C 的 <code>t_emb</code> 指向表的第 i 行，一个字节都不拷。</li>
           <li><strong>只在最后同步一次</strong>：每步都同步的话，CPU 要等 GPU 做完才发下一步，GPU 在两步之间空着。</li>
         </ul>
-        <p><strong>结果</strong>（Orin；还没接 A，每次观测跑 B 一次、C + Euler 10 次；预热 20 次后测 100 次；总时间用 CPU 墙钟，B 和 C×10 用 cudaEvent 分别计）：</p>
+        <p><strong>阶段实测（B + C×10，未接入 A）</strong>（Orin，每次观测跑 B 一次、C + Euler 10 次；预热 20 次后测 100 次；总时间用 CPU 墙钟，B 和 C×10 用 cudaEvent 分别计）：</p>
         <div class="tablewrap"><table>
           <thead><tr><th>engine</th><th class="num">端到端误差 rel_l2</th><th class="num">总时间（中位数 / P95）</th><th class="num">B</th><th class="num">C×10</th></tr></thead>
           <tbody>
@@ -478,7 +477,7 @@ D2H：x → actions.bin               // 整个过程只在最后同步一次</c
           </tbody>
         </table></div>
         <p>误差和 Python 检查脚本测的一致；P95 比中位数只多约 0.5 ms，延迟很稳。FP16 下 C 每步 5.2 ms，和 trtexec 不开 CUDA Graph 时的 5.7 ms 接近；trtexec 开 CUDA Graph 是每步 3.78 ms，每步差约 1.4 ms 就是 kernel 启动开销，10 步约 14 ms。所以下一步录 CUDA Graph，预计 B + C×10 降到约 48 ms（推测，未测）。</p>
-        <p><strong>还没接的部分</strong>：A 还没接，<code>img_emb</code> 来自 .bin（PyTorch 算的视觉输出）。A 的输出名和 B 的输入名都叫 <code>img_emb</code>，按名字分配显存会自动让它们共用；接上要加载第三个 engine、输入换成 <code>pixels.bin</code>（[3,3,512,512]）、在 B 前面先跑 A。预计每次观测 +48 ms，A 的 FP16 误差（8.5e-3）也会传到动作上，要重新确认端到端误差低于噪声底线。</p>
+        <p><strong>待接入部分（引擎 A 与图像预处理）</strong>：当前 <code>img_emb</code> 来自参考 <code>.bin</code>。A 的输出名和 B 的输入名同为 <code>img_emb</code>，按名字分配显存会自动让两者共用；接入后在 B 之前运行 A（输入 <code>pixels.bin</code> [3,3,512,512]），预计每次观测增加约 48 ms，且需将 A 的 FP16 误差（8.5e-3）纳入端到端动作误差验证。</p>
         <p class="small muted">TensorRT 加载时会报 "Using an engine plan file across different models of devices"，engine 就是在这台 Orin 上编的、结果和速度都正常。推测和日志里 "Unknown embedded device" 同一个原因：Jetson 上的 TensorRT 8.5 认不出设备型号（未验证）。</p>
         </section>
         <section class="sub" id="m10-mem"><h4 class="subt">显存：谁分配什么</h4>
@@ -512,7 +511,7 @@ D2H：x → actions.bin               // 整个过程只在最后同步一次</c
           <li><strong><code>tensorBytes</code></strong>：各维相乘 × 4（只接受 float32 和 int32，其他类型返回 0）。<code>k_cache</code> 是 [16, 5, 241, 64]，1,233,920 个数 × 4 = 4,935,680 B。顺带检查 <code>nbDims &lt; 0</code> 和某维 ≤ 0（动态形状时维度是 −1）。</li>
         </ul>
         <p><strong>t_emb 是 C 真实的输入</strong>：C 的输入是 <code>x_t</code> (1, 50, 32)、<code>t_emb</code> (1, 720)、<code>k_cache</code>、<code>v_cache</code> (16, 5, 241, 64)、<code>lang_mask</code> (1, 48)，输出 <code>v_t</code> (1, 50, 32)；B 的输入是 <code>img_emb</code>、<code>lang_tokens</code>（INT32）、<code>lang_mask</code>、<code>state</code>，输出 <code>k_cache</code>、<code>v_cache</code>。PyTorch 原版在去噪函数里由标量 t 现算时间编码，导出 C 时特意把这一步挪到外面：10 个 t 值（1.0, 0.9, …, 0.1）固定，用 float64 一次算好存成 <code>t_emb.bin</code>（10×720×4 B = 28.8 KB），既更准（正弦的角度最大约 1571 弧度，FP16 算不准）又不用每步重算。engine 有哪些输入输出，由导出时边界划在哪里决定，不一定和原版函数参数一样。查的办法：C++ 里遍历 <code>getNbIOTensors()</code>，对每个张量调 <code>getTensorIOMode</code>、<code>getTensorShape</code>；或者 <code>trtexec --verbose</code> 加载 engine 看日志。</p>
-        <p><strong>中间结果显存也可以自己管</strong>（只讲了，没做）：B 和 C 先后执行、从不同时运行，可以用 <code>createExecutionContextWithoutDeviceMemory()</code> 建上下文，按两者 <code>getDeviceMemorySize()</code> 的较大值分一块，再 <code>setDeviceMemory</code> 给两个上下文共用。前提是两者绝不能在不同 stream 上并行。更进一步可以实现 <code>IGpuAllocator</code>，让 TensorRT 的所有显存申请走自己的内存池。这里显存总共不到 1 GB，收益很小。</p>
+        <p><strong>中间结果显存复用（设计思路，未实现）</strong>：B 和 C 先后执行、从不同时运行，可以用 <code>createExecutionContextWithoutDeviceMemory()</code> 建上下文，按两者 <code>getDeviceMemorySize()</code> 的较大值分一块，再 <code>setDeviceMemory</code> 给两个上下文共用（前提是两者绝不在不同 stream 上并行）。更进一步可以实现 <code>IGpuAllocator</code>，让 TensorRT 的所有显存申请走自己的内存池。这里显存总共不到 1 GB，收益很小。</p>
         </section>
         <section class="sub" id="m10-kv"><h4 class="subt">VLA 的 KV cache</h4>
         <p>B 处理前缀（241 个 token：192 个图像 + 48 个语言 + 1 个状态）时每层算出 K、V，存成 KV cache；去噪 10 步里 C 每一步让 50 个动作 token 去 attend 这 241 个 token，直接读 cache，不把前缀重算 10 遍（省约 900 GFLOP）。</p>
@@ -600,7 +599,7 @@ D2H：x → actions.bin               // 整个过程只在最后同步一次</c
         </table></div>
         <p><strong>录制时的规矩</strong>：录制期间 stream 上的操作只记录、不执行，所以 <code>runOnce</code> 里不能有同步、<code>cudaMalloc</code> / <code>cudaFree</code>、在 CPU 上读 GPU 结果（现在都没有）。<code>cudaEventRecord</code> 可以录，它会成为图里的一个节点，所以 B、C 各自的计时在 Graph 模式下照样能用。</p>
         <p><strong>验收标准</strong>：精度上 Graph 模式写出的 <code>actions.bin</code> 和之前一样（FP16 rel_l2 约 3.8e-3）；时间上预计 C×10 从约 52 ms 降到约 38 ms，B 也略快，每次观测从 62.7 ms 降到约 48 ms（预估，未实测）。比预期慢很多时，用 nsys 看时间线里 GPU 是否还有空隙。</p>
-        <p class="small muted">状态：计划，代码还没写。</p>
+        <p class="small muted">注：CUDA Graph 捕获尚未合入 C++ 管线，上述加速为预估值。</p>
         </section>
         <section class="sub" id="m10-pit"><h4 class="subt">易错</h4>
         <ul class="plain">

@@ -85,7 +85,7 @@ sum += As[lanei][m] * Bs[lanej][m]                                          // �
 if (row &lt; M &amp;&amp; col &lt; N) C[row*N + col] = (causal &amp;&amp; col &gt; row) ? -INFINITY : sum * scale;</code></pre>
         <p><strong>为什么 Bs 的行号用 blockIdx.x</strong>：S 的列方向 j 由 blockIdx.x 决定；S 的第 j 列要用 k<sub>j</sub>，而 k<sub>j</sub> 在 Bt 里是横着的一行，所以要在 Bt 里沿竖直方向找第 j 行。lanei（threadIdx.y）只表示"这个线程搬 16 行里的哪一行"；用 y 方向的线程号搬 x 方向的数据是故意的，这样 warp 里相邻的 lanej 读 Bt 同一行相邻的数，读取是合并的。</p>
         <p><strong>为什么搬和用的下标不一样</strong>：每个线程只负责搬一个位置，但算的时候要的是别的线程搬进来的数。所以中间必须有 <code>__syncthreads()</code>；算完还要再同步一次，才能覆盖成下一块。</p>
-        <p>易错（写第一版时踩过）：</p>
+        <p>易错（实现 <code>gemm_nt</code> 时的常见错误）：</p>
         <ul class="plain">
           <li><strong>不能提前 return</strong>：<code>if (i &gt;= M || j &gt;= N) return;</code> 会让越界线程不搬数据。N = 241 时最后一个 block 里 i = 241..255 的线程负责搬 As 的第 1..15 行，它们走了，这些位置就是垃圾值；剩下的线程还在等 <code>__syncthreads()</code>，行为未定义。越界在搬数据时填 0、写回时判断就够了。</li>
           <li>写回地址是 <code>i*N + j</code>，不是 <code>i*K + j</code>：C 是 M×N，K 在这里是 d。</li>
@@ -141,13 +141,13 @@ softmax：N ≤ 1024 用 warp 版，更大用 online 版</code></pre>
         </table></div>
         <p><strong>大头是 QKᵀ，不是 softmax</strong>，和原先的预期不一样。原因有三条：</p>
         <ol class="plain">
-          <li><strong>gemm_nt 本身慢</strong>：它是 tiled 版，一个线程算一个格子，只有约 0.6 TFLOPS；gemm_reg 在 llm4k 上能到 2.86 TFLOPS。这是为了先写对而故意用的简单版本。</li>
+          <li><strong>gemm_nt 本身慢</strong>：它是 tiled 版，一个线程算一个格子，只有约 0.6 TFLOPS；gemm_reg 在 llm4k 上能到 2.86 TFLOPS（以简单实现作正确性对照基线）。</li>
           <li><strong>llm1k 的 P·V 只用了约 1/4 的 GPU</strong>：输出是 1024×64，reg 版每个 block 负责 128×128，列方向 ⌈64/128⌉ = 1、行方向 1024/128 = 8，整个 grid 只有 8 个 block。一个 block 只能在一个 SM 上跑，Orin 有 16 个 SM，一半闲着；每个 block 还有一半列越界，FFMA 在算 0。实测这个 kernel 每次 187 µs，约 0.72 TFLOPS。这和卷积里 K = 64 &lt; BM = 128 是同一类问题。</li>
           <li><strong>smolvla 慢在 launch</strong>：15 个头 × 3 = 45 次很小的 launch，每次平均约 23 µs，GPU 吃不满。</li>
         </ol>
         <p><strong>规律</strong>：块越大单个 block 越高效，但块的数量必须够多才能喂饱所有 SM。P·V 的问题可以换 64×64 的块（16 个 block），或者所有头一次 launch（grid.z = 头数，128 个 block）；后者就是 FlashAttention 的做法，所以朴素版不再单独调。</p>
         <p><strong>对 FlashAttention 的意义</strong>：单看 softmax 那一步，S 的读写只占 8～10%；但 S 的写出和读入也算在前两个 kernel 里。FlashAttention 的收益分三部分：S 不写回显存；三个 kernel 合成一个、所有头一次 launch；块内的 QKᵀ 用寄存器分块算。做完以后直接和上表对比。</p>
-        <p>易错（bench 跑出来的 bug）：llm2k_causal 报 NaN。N = 2048 &gt; 1024 走 online softmax；causal 时第 0 行只有第 1 个数有效，其余都是 −∞。线程开始时 m = −∞，读到的 cur 也是 −∞，<code>expf(m − m_new)</code> 算的是 exp(−∞ − (−∞)) = exp(NaN)。原注释假设"cur 是实数"，causal 下不成立。修法：逐个读数的循环里加 <code>if (m_new == -INFINITY) continue;</code>，和合并阶段已有的判断同理。causal_odd（N = 100）走 warp 版，没有这个问题，所以之前能通过。</p>
+        <p>易错（causal + online softmax 边界条件）：llm2k_causal 报 NaN。N = 2048 &gt; 1024 走 online softmax；causal 时第 0 行只有第 1 个数有效，其余都是 −∞。线程开始时 m = −∞，读到的 cur 也是 −∞，<code>expf(m − m_new)</code> 算的是 exp(−∞ − (−∞)) = exp(NaN)。原注释假设"cur 是实数"，causal 下不成立。修法：逐个读数的循环里加 <code>if (m_new == -INFINITY) continue;</code>，和合并阶段已有的判断同理。causal_odd（N = 100）走 warp 版，没有这个问题。</p>
         </section>
       </div>
 
@@ -198,7 +198,7 @@ for k0 = 0; k0 &lt; N; k0 += BC:
           <li>l 不会是 0：第一块里一定有第 0 个 key，causal 时也不会被遮掉（0 ≤ qi），所以第一块之后 m 就是有限值；后面整块被遮掉时只是加 0，不会出现 −∞ − (−∞) = NaN。</li>
         </ol>
         <p><strong>causal 只有一行</strong>：② 里 <code>s[j] = (kj &gt;= N || (causal &amp;&amp; kj &gt; qi)) ? -INFINITY : dot * scale;</code>。被遮掉的 key 分数是 −∞，③ 里 exp 之后是 0，对 l 和 o 都没有贡献，相当于这个 key 不存在。朴素版是在 gemm_nt 写 S 时把 j &gt; i 的位置写成 −∞，后面的 softmax 和 P·V 不需要知道有 causal。</p>
-        <p>易错（写这个 kernel 时出现过的错误）：</p>
+        <p>易错（FlashAttention v1 实现细节）：</p>
         <ul class="plain">
           <li>把指针当下标用（<code>K[Kh + …]</code>）；K 块的起点写成 <code>k0*BC*D</code>，应该是 <code>k0*D</code>（k0 已经是 key 的编号）。</li>
           <li>搬 K/V 的循环只跑 BC 次，只有 D = 64 时恰好对；正确的次数是 BC·D/BR。还有把 <code>BC*D/BR</code> 写进 for 的第三项，循环变量不增加，死循环。</li>
@@ -759,7 +759,7 @@ draw();
         <ul class="plain">
           <li><strong>① 现状</strong>：v4r 在 llm1k 上 2.34 TFLOPS，是 Orin FP32 峰值（约 5.3 TFLOPS）的 44%。</li>
           <li><strong>② 为什么不再往下抠</strong>：GEMM 里几乎每条指令都是 FFMA；attention 每个 K 块还要做 softmax：求行 max、行和要 shuffle，要算 exp，causal 要 mask，每轮要同步、写 Ps。v2 的 ncu 里 FFMA 只占已发指令的约 52%。这些指令在 FP32 上省不掉，所以离峰值的距离大部分不是"写得不好"，而是算法本身的指令构成。</li>
-          <li><strong>③ 下一步</strong>：要大幅提升，得把两个小 GEMM 换成 Tensor Core（<code>mma</code>，FP16 输入、FP32 累加），让矩阵乘的部分快一个量级，softmax 那部分留在 CUDA core 上。这一步留作以后。</li>
+          <li><strong>③ 后续方向</strong>：要大幅提升，得把两个小 GEMM 换成 Tensor Core（<code>mma</code>，FP16 输入、FP32 累加），让矩阵乘的部分快一个量级，softmax 那部分留在 CUDA core 上（Tensor Core 版本留作后续优化）。</li>
         </ul>
         <div class="note good"><strong>整条线的规律</strong>：每一版都先用 ncu 找最大的停顿，再改。v1 等 shared → v2 寄存器分块；v2 LDS 指令太多 → v3 float4；v2/v3 等显存 → v4r 双缓冲。和 GEMM 的 ③→⑦ 是同一条路。</div>
         </section>

@@ -109,7 +109,7 @@ for (…) if (idx &lt; n) y[rowOffset + idx] = v[i] * scale * w[idx];</code></pr
         <p><strong>易错</strong>：一个 warp 一行最多能放下 n = 1024（每个 lane 32 个数），但"能放下"不等于"更快"。实测 n ≥ 320 时 own_reg 更快，所以阈值是 256，不是最初猜的 1024。</p>
         </section>
         <section class="sub" id="rms-l2"><h4 class="subt">测量陷阱：L2 容量悬崖</h4>
-        <p><strong>现象</strong>：有一次 n = 3840 比 n = 4096 快一倍。</p>
+        <p><strong>现象</strong>：n = 3840 时延曾比 n = 4096 快一倍。</p>
         <p><strong>原因</strong>：工作集小于约 3.5 MiB 时，数据在两次计时之间留在 L2 里，有效带宽 240～253 GB/s，超过了显存峰值 204.8 GB/s。那次只是恰好在 L2 里，不是 kernel 更快。</p>
         <p><strong>做法</strong>：带宽类 kernel 用远大于 L2 的数据量测；ncu 的 kernel replay 会打乱 L2，不能用来看"热缓存"下的表现。</p>
         </section>
@@ -125,7 +125,7 @@ for (…) if (idx &lt; n) y[rowOffset + idx] = v[i] * scale * w[idx];</code></pr
         <p><strong>做法</strong>：写一个 LLaMA 风格的单层（hidden 2048），RMSNorm 可以切换成 eager / ours，用 NVTX 标记各模块，nsys 按模块统计 kernel 时间，再不开工具用 CUDA event 计时。</p>
         <p><strong>结果</strong>：RMSNorm 只占整层约 2%。prefill 整层快 1.5%（按 Amdahl 预测 1.4%）；decode batch 1 快 10%、batch 8 快 2%。</p>
         <p><strong>为什么 decode 收益大</strong>：decode 每次只算 1 个 token，GPU 很快就算完，时间有一部分花在等 CPU 发 kernel 上。每个 eager RMSNorm 是 6 个 kernel，换成 1 个，每层少发 10 个 kernel，每个约 15 μs 的 CPU 开销。batch 越大 GPU 越忙，这部分占比越小。</p>
-        <p><strong>易错</strong>：一开始在 nsys 下测到 decode 快 20%，不开工具复测只有 10%。nsys 会放大每次发 kernel 的开销，结论要用不带工具的计时确认。</p>
+        <p><strong>易错</strong>：nsys 会放大每次 launch kernel 的开销（nsys 下 decode 快 20%，无工具计时实测为 10%），性能结论需以不带工具的计时为准。</p>
         </section>
         <section class="sub" id="rms-s7"><h4 class="subt">⑦ TORCH_LIBRARY 与融合边界</h4>
         <p><strong>为什么要注册</strong>：pybind 只是把 C++ 函数交给 Python，PyTorch 不知道这个算子，compile 遇到它只能切断图。用 <code>TORCH_LIBRARY</code> 注册成 <code>torch.ops.ai_infra.rms_norm</code>，提供 schema、CUDA 实现和 Meta 实现（只推形状，compile 抓图时用）。</p>
@@ -137,7 +137,7 @@ for (…) if (idx &lt; n) y[rowOffset + idx] = v[i] * scale * w[idx];</code></pr
       <li><strong>运行</strong>：生成的 Python 文件按顺序调用各个 kernel，走到这个节点时调用我们的算子，经 dispatcher 进入 CUDA 实现。<code>reduce-overhead</code> 时再录 CUDA Graph。</li>
     </ol>
         <p><strong>结果</strong>：A100 整层 decode b1，eager+ours −29%，compile −30%，但 compile+ours 只有 −23%，比只用 compile 还慢。读 inductor_cache 生成的代码发现，Inductor 会把"残差相加 + norm2"融成一个 kernel；我们的算子是黑盒，这次融合做不了，kernel 从 14 个变成 15 个。</p>
-        <p><strong>易错</strong>：explain 报过一次 graph break，原因是扩展在 forward 里第一次调用时才加载。改成在 <code>__init__</code> 里加载（先注册、再 compile、最后调用）后切断消失，但计时不变，变慢的真正原因是少了一次融合。</p>
+        <p><strong>易错</strong>：如果在 forward 首次调用时才加载扩展，explain 会报一次 graph break。改成在 <code>__init__</code> 里加载（先注册、再 compile、最后调用）后切断消失，但耗时不变，变慢的真正原因是少了一次融合。</p>
         </section>
         <section class="sub" id="rms-s8"><h4 class="subt">⑧ fused add + RMSNorm</h4>
         <p><strong>做法</strong>：h = x + residual 只写一次，归一化直接用寄存器里的值，不再从显存读回 h。</p>
@@ -153,7 +153,7 @@ for (int i = 0; i &lt; PER_THREAD; ++i) {
       <li><strong>接口</strong>：<code>fused_add_rms_norm(Tensor x, Tensor residual, Tensor weight, float eps) -&gt; (Tensor, Tensor)</code>，返回新张量 h、y（不原地，Meta 只要两个 empty_like）。检查三个张量 CUDA / float32 / 连续，<code>residual.sizes() == x.sizes()</code>，weight 是 [n]。只支持 n ≤ 33792（1024 × 33），没有循环版后路；对 LLaMA-3-405B 的 16384 也够。</li>
       <li><strong>接进层里</strong>：<code>a = attn(norm1(x)); h, n = fused_add_rms_norm(a, x, norm2.weight, norm2.eps); return h + mlp(n)</code>。kernel 参数叫 x 的传的是 attn 输出、叫 r 的是原输入（加法顺序无所谓）。norm2 模块保留只为参数结构一致，<code>load_state_dict</code> 能直接加载同一组权重。</li>
       <li><strong>为什么"残差最后加"也能融合</strong>：LLaMA 是 pre-norm，注意力子块最后的 <code>h = x + a</code> 和 MLP 子块开头的 <code>norm2(h)</code> 时间上紧挨着；MLP 最后的 <code>out = h + m</code> 后面接的是下一层的 norm1，多层叠起来也能融合（vLLM 把 residual 在层间传下去）。单层里 norm1 和最后那个 add 暂时没融合。</li>
-      <li><strong>自己写 TODO 时踩的坑</strong>：<code>x[...] + r</code> 加的是指针；<code>h = …</code> 是改指针变量本身，要写 <code>h[下标]</code>；<code>if (h = col &lt; n)</code> 把 bool 赋给指针；<code>h = v[rowOffset+col]</code> 下标放反——h 是显存里所有行（下标 rowOffset + col），v 是这个线程自己的 PER_THREAD 个寄存器（下标 i）。条件里只放判断，赋值放在后面。</li>
+      <li><strong>易错</strong>：<code>x[...] + r</code> 加的是指针；<code>h = …</code> 是改指针变量本身，要写 <code>h[下标]</code>；<code>if (h = col &lt; n)</code> 把 bool 赋给指针；<code>h = v[rowOffset+col]</code> 下标放反——h 是显存里所有行（下标 rowOffset + col），v 是这个线程自己的 PER_THREAD 个寄存器（下标 i）。条件里只放判断，赋值放在后面。</li>
     </ul>
         <p><strong>结果</strong>：kernel 数追平（14 对 14），eager+fused 334.6 μs 已接近 compile 的 332.0 μs；但 compile+fused 是 362.9 μs，GPU kernel 时间还多 26 μs。kernel 数一样以后，比的是 kernel 本身。</p>
         </section>
@@ -168,7 +168,7 @@ for (int i = 0; i &lt; PER_THREAD; ++i) {
         <p><strong>怎么查</strong>：Triton 生成代码里有 <code>tt.divisibility 16</code>，说明它知道地址 16 字节对齐，用的是 128 位读取。</p>
         <p><strong>改法</strong>：n % 4 == 0 且指针 16 字节对齐时用 <code>LDG.E.128</code> 一次读 4 个 float，否则退回标量版。指令少了，等待的轮数也少。</p>
         <p><strong>结果</strong>：1 行 norm 2.28 μs（Triton 3.25），add + norm 4.43 μs（Triton 2.71）。整层 GPU kernel 时间 278.0 vs Inductor 276.4 μs；CUDA Graph 下 decode b1 只慢 0.6%，b8 打平。</p>
-        <p><strong>易错</strong>：计时前要先让 GPU 升频（预热）。有一次扫描在升频前测，1 行 128 × 16 测成了 8.25 μs，预热后实为 4.52 μs。</p>
+        <p><strong>易错</strong>：计时前要先让 GPU 升频（预热）。GPU 升频前测 1 行 128 × 16 曾为 8.25 μs，预热后实测为 4.52 μs。</p>
         </section>
       </div>
 
@@ -208,7 +208,7 @@ for (int i = 0; i &lt; PER_THREAD; ++i) {
       <tbody>
         <tr><td>1</td><td><code>python src/llama/export_onnx.py ours</code></td><td>PyTorch 用固定输入算出 ref，再导出 ONNX。每个 RMSNorm 从 7 个节点变成 1 个 <code>RmsNorm</code>，eps 写进节点属性。产出 <code>layer_ours_*.onnx</code>、<code>io_*.pt</code>、<code>graph_ours.txt</code></td><td>ONNX 里有没有留下自定义节点</td></tr>
         <tr><td>2</td><td><code>cmake --build build-orin --target rmsnorm_trt_plugin</code></td><td><code>nvcc</code> 编译 plugin、launch.cuh 和 kernels.cu，产出 <code>librmsnorm_trt_plugin.so</code></td><td>plugin 能不能脱离 PyTorch 编译</td></tr>
-        <tr><td>3</td><td><code>scripts/build_trt_engines.sh ours</code> 里的第一条 trtexec：<code>--saveEngine</code>、<code>--plugins</code>、<code>--noTF32</code>、<code>--exportLayerInfo</code></td><td>TensorRT 解析 ONNX、调用 plugin 查形状和类型、做融合、实测挑 kernel，产出 <code>ours_*_fp32.engine</code> 和 <code>*_layers.json</code>；顺带跑随机输入，得到普通计时</td><td>日志里有 <code>Successfully created plugin: RmsNorm</code>，说明确实找到了 plugin；layers.json 说明 Myelin 被切成 17 段</td></tr>
+        <tr><td>3</td><td><code>scripts/build_trt_engines.sh ours</code> 里的第一条 trtexec：<code>--saveEngine</code>、<code>--plugins</code>、<code>--noTF32</code>、<code>--exportLayerInfo</code></td><td>TensorRT 解析 ONNX、调用 plugin 查形状和类型、做融合、实测挑 kernel，产出 <code>ours_*_fp32.engine</code> 和 <code>*_layers.json</code>；同时用随机输入跑普通计时</td><td>日志里有 <code>Successfully created plugin: RmsNorm</code>，说明确实找到了 plugin；layers.json 说明 Myelin 被切成 17 段</td></tr>
         <tr><td>4</td><td>同一脚本里的第二条 trtexec：<code>--loadEngine</code>、<code>--useCudaGraph</code></td><td>加载 engine，用 CUDA Graph 重放并计时</td><td>去掉 CPU 发射开销后要多久：b1 1.21 ms</td></tr>
         <tr><td>5</td><td>同一脚本里的第三条 trtexec：<code>--dumpProfile</code>、<code>--separateProfileRun</code>、<code>--exportProfile</code></td><td>逐层统计时间，写入 <code>*_profile.json</code></td><td>时间花在哪：norm2 5.9 μs、norm1 16.5 μs；b8 时 MLP 三个矩阵乘 0.87 ms，attention 段 3.05 ms</td></tr>
         <tr><td>6</td><td><code>TRT_PLUGINS=build-orin/librmsnorm_trt_plugin.so python src/llama/trt_check.py build-onnx/layer_ours/ours</code></td><td>用导出时的同一个 x 运行 engine，计算 <code>max|out − ref|</code> 和相对误差；再用 CUDA event 计时</td><td>结果对不对：误差约 1e-6，和 eager engine 同一量级</td></tr>
@@ -229,7 +229,7 @@ for (int i = 0; i &lt; PER_THREAD; ++i) {
         <li>"n=3840 比 4096 快一倍"：那次运行数据恰好在 L2 里。</li>
         <li>"kernel replay 的 ncu 能看热缓存"：不能，它会打乱 L2。</li>
         <li>"warp 版到 1024 都更快"：320 起就更慢。</li>
-        <li>"graph break 让 compile+ours 变慢、cg 要录两段"：切断只发生在脚本里第一次 explain，修好后耗时不变，变慢只因少了一次融合。</li>
+        <li>"graph break 让 compile+ours 变慢、cg 要录两段"：切断只出现在首次 explain 阶段，修好后耗时不变，变慢只因少了一次融合。</li>
         <li>"Inductor 的融合 kernel 写出 h"：读生成代码后发现它不写 h，最后用 x + attn + mlp 重算。</li>
         <li>"128×16 对所有行数都合适"：只在很多行时对；1 行时它在所有切法里最慢。</li>
         <li>"warp 版能救 1 行的情况"：方向反了，warp 版每行只有 32 线程，适合 n 小、行多。</li>
@@ -253,7 +253,7 @@ for (int i = 0; i &lt; PER_THREAD; ++i) {
         <li>float4 之后，1 行 add+norm 仍比 Triton 慢 1.7 μs（4.43 vs 2.71），而 1 行 norm 我们更快：候选是 warp 间规约改成只同步 1 次，未验证。</li>
         <li>单 kernel 扫描差 14 μs，整层里差 26 μs，多出来的部分从哪来（推测是缓存状态）。</li>
         <li>按 A100 数据定的行数规则，在 Orin 上很多行时（变成 256×8）是快是慢，需要锁频后测。</li>
-        <li>TensorRT FP32 + 禁 TF32 时，Myelin 为什么在 b8 给矩阵乘挑了 sliced1x4 sgemm（每个 2.4 ms，PyTorch 整层才 1.8 ms）。开 FP16 后换成 h16816gemm 系列，b8 2.44 ms，但仍慢于 PyTorch FP32 的 1.80 ms（不同时间测的）；开 TF32 没测。</li>
+        <li>TensorRT FP32 + 禁 TF32 时，Myelin 为什么在 b8 给矩阵乘挑了 sliced1x4 sgemm（每个 2.4 ms，PyTorch 整层才 1.8 ms）。开 FP16 后换成 h16816gemm 系列，b8 2.44 ms，但仍慢于 PyTorch FP32 的 1.80 ms（来自不同轮次测量；未测开启 TF32）。</li>
         <li>ours engine 里 norm1 16.5 μs、norm2 只要 5.9 μs，差在哪（未查）。</li>
         <li>不对齐为什么让 own_t / cub 在 rows=512、256 / 512 线程时更快。</li>
         <li>own_reg 128 线程为什么把对齐代价放大到约 27%，256 / 512 线程只有约 2%。</li>

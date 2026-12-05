@@ -4,14 +4,14 @@
       <p class="why"><strong>主线</strong>：scan 求每个位置的前缀和。reduction 只要最后一个总和，scan 要保留每一个中间结果。串行写法是一条长度 n 的依赖链，能并行是因为加法满足结合律、顺序可以重排：先在小范围里算局部前缀和，再把各段拼起来。和 softmax 一样是带宽问题，优化同样沿"分工"（一个 block / 一个 warp / 多个 block）和"算法"（读几遍、几个 kernel）两个方向走。</p>
       <div class="blk ch" id="m15-ch1"><h3><span class="chn">1</span>概念</h3>
         <section class="sub" id="m15-s0"><h4 class="subt">结果总览</h4>
-        <p>计时长度 1M、16M、64M 个 int，参考是 CUB 的 <code>cub::DeviceScan::InclusiveSum</code> 和同样数据量的 copy（Orin，锁频 1300 MHz，GB/s，括号是占 copy 的比例）。① ② ③ 已完成；④ 只讲了思路，暂不写。</p>
+        <p>计时长度 1M、16M、64M 个 int，参考是 CUB 的 <code>cub::DeviceScan::InclusiveSum</code> 和同样数据量的 copy（Orin，锁频 1300 MHz，GB/s，括号是占 copy 的比例）。① ② ③ 已实现并实测；④ 仅作算法原理整理，未实现。</p>
         <div class="tablewrap"><table>
           <thead><tr><th>版本</th><th>分工</th><th>做法</th><th>能处理的 n</th><th>结果</th></tr></thead>
           <tbody>
             <tr><td>① block</td><td>1 个 block</td><td>shared memory 里做 Hillis-Steele</td><td>n ≤ 1024</td><td>所有 n ≤ 1024 的长度 PASS（太短，没有计时）</td></tr>
             <tr><td>② multi</td><td>多个 block</td><td>三级：局部 scan → block 和 scan → 加偏移</td><td>任意</td><td>全部 PASS；1M 30.0（18%）、16M 31.7（16%）、64M 22.0（12%）</td></tr>
             <tr><td>③ warp</td><td>多个 block</td><td>每线程 4 个数（int4）+ <code>__shfl_up_sync</code> + warp 之间经 shared</td><td>任意</td><td>全部 PASS；1M 63.0（37%）、16M 68.6（36%）、64M 51.1（27%），比 ② 快 2 倍多</td></tr>
-            <tr><td>④ lookback（可选）</td><td>多个 block</td><td>decoupled look-back，单个 kernel</td><td>任意</td><td class="muted">只讲了思路（见下面 ④），暂不写</td></tr>
+            <tr><td>④ lookback（可选）</td><td>多个 block</td><td>decoupled look-back，单个 kernel</td><td>任意</td><td class="muted">仅原理整理（见下面 ④），未实现</td></tr>
             <tr><td>CUB（参考）</td><td>—</td><td>look-back + 每线程多个数</td><td>任意</td><td>1M 138（84%）、16M 159（82%）、64M 159（84%）</td></tr>
           </tbody>
         </table></div>
@@ -285,7 +285,7 @@ block 3 往前看：30（A）→ 20（A）→ 10（P，停），excl = 60，公�
         </ol>
         <p><strong>和 double buffering 不是一回事</strong>：double buffering 在一个 block 内部，让搬下一块和算这一块重叠；look-back 是 block 之间的通信协议，省掉的是一整个 kernel 和一遍读写。</p>
         <p>更贴切的类比是加法器：接力像逐位进位，look-back 像跳跃进位。一句话：把"自己的部分"和"依赖别人的部分"拆开，自己的部分先公布，依赖别人的部分往前查到第一个已确定的结果就停。CUB 还让一个 warp 同时往前看 32 个 block、再用 shuffle 加起来。</p>
-        <p class="small muted">决定先不写 ④：思路已经讲清，难点在内存可见性和调度细节，调试耗时，而之后的卷积和 attention 用不上它。scan 在 ③ 收尾。</p>
+        <p class="small muted">说明：本节 ④ 仅梳理算法与同步难点，工程实现止步于三级 scan ③。</p>
         </section>
       </div>
 
