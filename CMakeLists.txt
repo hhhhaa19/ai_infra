@@ -48,3 +48,9 @@ target_compile_options(rmsnorm_trt_plugin PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O2
 add_cuda_example(gemm_bench src/gemm/gemm_bench.cu)
 target_link_libraries(gemm_bench PRIVATE CUDA::cublas)
 target_compile_options(gemm_bench PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3> $<$<COMPILE_LANGUAGE:CUDA>:-Xptxas=-v>)
+
+# SmolVLA 部署管线：引擎 B + C×10 + Euler（src/vla/vla_infer.cu）
+add_executable(vla_infer src/vla/vla_infer.cu)
+target_include_directories(vla_infer PRIVATE "${TENSORRT_INCLUDE_DIR}")
+target_link_libraries(vla_infer PRIVATE CUDA::cudart "${TENSORRT_LIBRARY}")
+target_compile_options(vla_infer PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O2> $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
