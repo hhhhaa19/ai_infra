@@ -1,0 +1,352 @@
+<article class="mod" id="m18" hidden>
+      <div class="eyebrow">模块 18</div>
+      <h2>Tensor Core FP16 GEMM（WMMA）</h2>
+      <p class="why"><strong>主线</strong>：FP32 寄存器分块已经接近 CUDA Core 上限，再往上需要换到专门做矩阵乘加的 Tensor Core。本模块以 <code>m16n16k16</code> WMMA 为例，对比直接读全局内存（<code>wmma_gemm</code>，17.6 TFLOPS）与 shared memory 分块 + 向量化搬运 + 8 warp 复用（<code>wmma_tiled</code>，66.6 TFLOPS，4096³，A100），并分析与 cuBLAS GemmEx（237.1 TFLOPS）之间的差距。</p>
+
+      <div class="blk ch" id="m18-ch1"><h3><span class="chn">1</span>概览</h3>
+        <section class="sub" id="m18-sum"><h4 class="subt">结果总览</h4>
+        <p>A100-PCIe-40GB，FP16 输入 / FP32 累加，CUDA event 计 20 次取中位数（实测）；正确性以 CPU double 为基准，6 组形状（含 <code>64×48×37</code>、<code>127×129×65</code>、<code>1×300×77</code>、<code>200×3×513</code> 等不整齐形状）全部 PASS，相对 L2 误差 <code>rel_l2 ≈ 1e-7</code>。</p>
+        <div class="tablewrap"><table>
+          <thead><tr><th>形状</th><th class="num">wmma_v1</th><th class="num">wmma_tiled</th><th class="num">cuBLAS GemmEx FP16</th><th class="num">tiled / cuBLAS</th></tr></thead>
+          <tbody>
+            <tr><td>1024³</td><td class="num">8.8 TFLOPS (0.243 ms)</td><td class="num">18.2 TFLOPS (0.118 ms)</td><td class="num">43.7 TFLOPS (0.049 ms)</td><td class="num">42%</td></tr>
+            <tr><td>2048³</td><td class="num">9.1 TFLOPS (1.888 ms)</td><td class="num">28.6 TFLOPS (0.601 ms)</td><td class="num">110.7 TFLOPS (0.155 ms)</td><td class="num">26%</td></tr>
+            <tr><td>4096³</td><td class="num">17.6 TFLOPS (7.805 ms)</td><td class="num win">66.6 TFLOPS (2.064 ms)</td><td class="num">237.1 TFLOPS (0.580 ms)</td><td class="num">28%</td></tr>
+          </tbody>
+        </table></div>
+        <ul class="plain">
+          <li><strong>算力量级对比</strong>：A100 FP32 CUDA Core 理论峰值约 19.5 TFLOPS，FP16 Tensor Core（FP32 累加）理论峰值约 312 TFLOPS。<code>wmma_tiled</code> 在 4096³ 上达到 66.6 TFLOPS，为 FP32 峰值的 3.4 倍，距离 cuBLAS GemmEx（237.1 TFLOPS）还有约 3.5 倍差距。</li>
+          <li><strong>形状支持</strong>：<code>wmma_gemm</code>（<code>wmma_v1</code>）要求 <code>M、N</code> 为 32 的倍数且 <code>K</code> 为 16 的倍数；<code>wmma_tiled</code> 支持任意 <code>M、N、K</code>。</li>
+        </ul>
+        </section>
+      </div>
+
+      <div class="blk ch" id="m18-ch2"><h3><span class="chn">2</span>Tensor Core 与 WMMA 基础</h3>
+        <section class="sub" id="m18-tc"><h4 class="subt">CUDA 核心 vs Tensor Core</h4>
+        <p><strong>同核异构执行单元</strong>：在同一个 CUDA kernel 中，标量算术（索引计算、循环变量、普通浮点运算）走 FP32 CUDA Core，而 <code>wmma::mma_sync</code> 由硬件派发到专门的矩阵乘加单元 Tensor Core。</p>
+        <p><strong>WMMA 接口</strong>：WMMA（Warp Matrix Multiply-Accumulate，命名空间 <code>nvcuda::wmma</code>）是 CUDA C++ 提供的接口，让一个 warp（32 个线程）协作在 Tensor Core 上完成小矩阵块 <code>D = A × B + C</code> 的加载、乘加与写回。</p>
+        </section>
+
+        <section class="sub" id="m18-warp"><h4 class="subt">warp 协作与 fragment 模型</h4>
+        <p><strong>以 warp 为单位调用</strong>：FP32 分块 GEMM 中，每个线程独立计算一个标量或一块 8×8；WMMA 中，一个 warp 的 32 个线程必须共同调用 <code>load_matrix_sync</code>、<code>mma_sync</code>、<code>store_matrix_sync</code>。</p>
+        <p><strong>fragment 是分布式矩阵块</strong>：<code>wmma::fragment</code> 在语法上是局部变量，本质上是"分布在当前 warp 32 条 lane 寄存器中的一块矩阵"。</p>
+        <p><strong>布局未指定</strong>：WMMA 规范不规定哪条 lane 持有矩阵的哪几个元素（官方文档明确说明分布未指定、且可随 GPU 架构变化）。编写 WMMA 时不能按元素下标拆分 fragment，只需关心<strong>每个 warp 负责输出矩阵 D 的哪一块</strong>。</p>
+        </section>
+
+        <section class="sub" id="m18-1632"><h4 class="subt">区分 16 与两个 32</h4>
+        <ul class="plain">
+          <li><strong>16（<code>m16n16k16</code>）</strong>：选定的 WMMA 矩阵块尺寸。单次 <code>mma_sync</code> 计算 A 的 <code>16×16</code> 与 B 的 <code>16×16</code> 乘加并更新 D 的 <code>16×16</code>；沿 K 方向一次累加 16 项，因此 K 循环步长为 <code>k += 16</code>。</li>
+          <li><strong>32（warp 线程数）</strong>：硬件上 1 个 warp 固定包含 32 个线程，用 <code>threadIdx.x / 32</code> 计算块内 <code>warp_id</code>。</li>
+          <li><strong>32（<code>wmma_gemm</code> 的 block 输出边长）</strong>：<code>wmma_gemm</code> 每个 block 配 128 个线程 = 4 个 warp（排成 2×2），每个 warp 算 <code>16×16</code>，block 覆盖 D 的 <code>32×32</code> 区域。这里的 32 是矩阵边长（<code>2 × 16</code>），与 warp 线程数单位不同。</li>
+        </ul>
+        </section>
+      </div>
+
+      <div class="blk ch" id="m18-ch3"><h3><span class="chn">3</span>wmma_gemm：全局内存直读基线</h3>
+        <section class="sub" id="m18-v1code"><h4 class="subt">分工与坐标映射</h4>
+        <p>每个 block 128 个线程（4 个 warp 排成 2 行 × 2 列），覆盖 D 的 <code>32×32</code> 区域，沿 K 每次步进 16，直接从全局内存加载并写回。</p>
+<pre><code>namespace wmma = nvcuda::wmma;
+
+__global__ void wmma_gemm(const half* A, const half* B, float* D,
+                          int M, int N, int K) {
+    int warp_id  = threadIdx.x / 32;                 // 块内 warp 编号：0, 1, 2, 3
+    int warpX_id = blockIdx.x * 2 + warp_id % 2;     // 全局 tile 列号
+    int warpY_id = blockIdx.y * 2 + warp_id / 2;     // 全局 tile 行号
+
+    int tile_m = 16 * warpY_id;                      // m 是行，对应 y
+    int tile_n = 16 * warpX_id;                      // n 是列，对应 x
+
+    wmma::fragment&lt;wmma::matrix_a, 16, 16, 16, half, wmma::row_major&gt; a_frag;
+    wmma::fragment&lt;wmma::matrix_b, 16, 16, 16, half, wmma::row_major&gt; b_frag;
+    wmma::fragment&lt;wmma::accumulator, 16, 16, 16, float&gt; d_frag;
+    wmma::fill_fragment(d_frag, 0.0f);
+
+    for (int k = 0; k &lt; K; k += 16) {
+        wmma::load_matrix_sync(a_frag, A + tile_m * K + k, K);   // ldm = K
+        wmma::load_matrix_sync(b_frag, B + k * N + tile_n, N);   // ldm = N
+        wmma::mma_sync(d_frag, a_frag, b_frag, d_frag);
+    }
+    wmma::store_matrix_sync(D + tile_m * N + tile_n, d_frag, N, wmma::mem_row_major);
+}
+// 启动：dim3 grid(N / 32, M / 32), block = 128</code></pre>
+        <ul class="plain">
+          <li><strong>坐标映射示例</strong>：设 <code>blockIdx = (1, 0)</code>、<code>threadIdx.x = 75</code>。<code>warp_id = 75 / 32 = 2</code>；<code>warpY_id = 0 × 2 + 2 / 2 = 1</code>，<code>warpX_id = 1 × 2 + 2 % 2 = 2</code>，对应 D 起点 <code>(tile_m, tile_n) = (16, 32)</code>（覆盖行 16..31、列 32..47）。K 循环第 1 轮（<code>k = 0</code>）读 <code>A[16, 0]</code>、<code>B[0, 32]</code>，第 2 轮（<code>k = 16</code>）读 <code>A[16, 16]</code>、<code>B[16, 32]</code>。</li>
+          <li><strong>性能瓶颈</strong>：各 warp 独立从全局内存加载 <code>a_frag</code> 和 <code>b_frag</code>，同一块 A 和 B 被相邻 warp 重复读取，且无越界处理，仅支持对齐尺寸。</li>
+        </ul>
+
+        <p><strong>动画 1 · block 内 warp tile 分工</strong>：切换 <code>wmma_gemm</code>（32×32，4 个 warp）和 <code>wmma_tiled</code>（128×128，8 个 warp），拖动 <code>threadIdx.x</code> 滑块观察在 31→32、63→64 处跨越 warp 边界换块。</p>
+        <p class="sr-only">交互图：展示 wmma_gemm（4 个 warp，2×2 覆盖 32×32）与 wmma_tiled（8 个 warp，2×4 覆盖 128×128）的 D 区域划分，拖动 threadIdx.x 实时高亮对应的 warp tile。</p>
+        <div class="anim" id="anim-wm1-root">
+          <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:8px">
+            <button type="button" id="anim-wm1-m1">wmma_gemm (4 warp, 32×32)</button>
+            <button type="button" id="anim-wm1-m2">wmma_tiled (8 warp, 128×128)</button>
+            <label style="font-size:13px;display:flex;align-items:center;gap:6px">
+              <span>threadIdx.x = <strong id="anim-wm1-tv">75</strong></span>
+              <input type="range" id="anim-wm1-sl" min="0" max="127" value="75" style="width:160px">
+            </label>
+          </div>
+          <svg id="anim-wm1-sv" viewBox="0 0 540 250" width="100%" style="max-width:620px" role="img" aria-label="block 内 warp tile 分工"></svg>
+          <div id="anim-wm1-res" style="font-size:14px;margin-top:6px;line-height:1.7"></div>
+        </div>
+        <script>
+        (function(){
+          const PFX='anim-wm1-',$=i=>document.getElementById(PFX+i);
+          const ns='http://www.w3.org/2000/svg',sv=$('sv');
+          let mode=1,tid=75;
+          function el(t,a,txt){const e=document.createElementNS(ns,t);for(const k in a)e.setAttribute(k,a[k]);if(txt!==undefined)e.textContent=txt;sv.appendChild(e);return e}
+          function draw(){
+            sv.innerHTML='';
+            const sl=$('sl');
+            const maxT=mode===1?127:255;
+            sl.max=maxT;
+            if(tid>maxT){tid=maxT;sl.value=tid;}
+            $('tv').textContent=tid;
+            const wid=Math.floor(tid/32),lane=tid%32;
+            const rows=2,cols=mode===1?2:4;
+            const tileH=mode===1?16:64,tileW=mode===1?16:32;
+            const cw=mode===1?84:56,ch=mode===1?84:84;
+            const ox=24,oy=36;
+            el('text',{x:ox,y:22,fill:'var(--muted)','font-size':13},
+              mode===1?'wmma_gemm (128 线程) → D 的 32×32 区域（每块 16×16）':'wmma_tiled (256 线程) → D 的 128×128 区域（每块 64×32 = 4×2 个 16×16）');
+            for(let r=0;r<rows;r++){
+              for(let c=0;c<cols;c++){
+                const w=r*cols+c;
+                const active=(w===wid);
+                const x=ox+c*cw,y=oy+r*ch;
+                el('rect',{x:x+2,y:y+2,width:cw-4,height:ch-4,rx:6,
+                  fill:active?'var(--accent-soft)':'var(--panel)',
+                  stroke:active?'var(--accent)':'var(--line)',
+                  'stroke-width':active?2.5:1});
+                if(mode===2){
+                  for(let sr=1;sr<4;sr++) el('line',{x1:x+2,y1:y+2+sr*(ch-4)/4,x2:x+cw-2,y2:y+2+sr*(ch-4)/4,stroke:'var(--line)','stroke-dasharray':'2 2'});
+                  el('line',{x1:x+2+(cw-4)/2,y1:y+2,x2:x+2+(cw-4)/2,y2:y+ch-2,stroke:'var(--line)','stroke-dasharray':'2 2'});
+                }
+                el('text',{x:x+cw/2,y:y+ch/2-4,'text-anchor':'middle','font-size':13,'font-weight':active?'700':'500',fill:active?'var(--accent)':'var(--ink)'},'warp '+w);
+                el('text',{x:x+cw/2,y:y+ch/2+14,'text-anchor':'middle','font-size':11,fill:'var(--muted)'},
+                  '['+(r*tileH)+'..'+(r*tileH+tileH-1)+', '+(c*tileW)+'..'+(c*tileW+tileW-1)+']');
+              }
+            }
+            const wr=Math.floor(wid/cols),wc=wid%cols;
+            const ix=ox+cols*cw+24;
+            el('rect',{x:ix,y:oy+2,width:240,height:164,rx:8,fill:'var(--code-bg)',stroke:'var(--line)'});
+            el('text',{x:ix+14,y:oy+28,fill:'var(--ink)','font-size':13,'font-weight':'700'},'threadIdx.x = '+tid);
+            el('text',{x:ix+14,y:oy+52,fill:'var(--accent)','font-size':13},'warp_id = '+tid+' / 32 = '+wid);
+            el('text',{x:ix+14,y:oy+74,fill:'var(--muted)','font-size':12},'lane = '+tid+' % 32 = '+lane);
+            el('text',{x:ix+14,y:oy+100,fill:'var(--ink)','font-size':12},'块内行列: ('+wr+', '+wc+')');
+            el('text',{x:ix+14,y:oy+122,fill:'var(--ink)','font-size':12},'D 起点: ('+(wr*tileH)+', '+(wc*tileW)+')');
+            el('text',{x:ix+14,y:oy+146,fill:'var(--good)','font-size':11.5},'整个 warp 32 条 lane 同属此块');
+            $('res').innerHTML='当前 <code>threadIdx.x = '+tid+'</code> 落在 <strong>warp '+wid+'</strong>（lane '+lane+'），负责块内偏移 <code>('+(wr*tileH)+', '+(wc*tileW)+')</code> 起的 <code>'+tileH+'×'+tileW+'</code> 区域。把滑块拉过 31→32 或 63→64 可以看到换块。';
+          }
+          $('m1').onclick=()=>{mode=1;draw()};
+          $('m2').onclick=()=>{mode=2;draw()};
+          $('sl').oninput=e=>{tid=parseInt(e.target.value,10);draw()};
+          draw();
+        })();
+        </script>
+
+        <p><strong>动画 2 · K 循环推进（例：A 全 1、B 全 2，K = 32）</strong>：拖动滑块或点"下一步"，看 A 选区右移、B 选区下移、D 块原地累加 <code>32 → 64</code>。</p>
+        <p class="sr-only">动画：K = 32 分两轮 k = 0 和 k = 16，A 选区右移、B 选区下移、D 的 16×16 累加器逐轮加 32 到 64。</p>
+        <div class="anim" id="anim-wmk-root">
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px">
+            <button type="button" id="anim-wmk-step">下一步</button>
+            <button type="button" id="anim-wmk-reset">重来</button>
+            <label style="font-size:13px;display:flex;align-items:center;gap:6px">
+              <span>阶段：</span>
+              <input type="range" id="anim-wmk-sl" min="0" max="2" value="0" style="width:120px">
+              <strong id="anim-wmk-lbl">清零 (d_frag = 0)</strong>
+            </label>
+          </div>
+          <svg id="anim-wmk-sv" viewBox="0 0 540 230" width="100%" style="max-width:620px" role="img" aria-label="WMMA K 循环累加过程"></svg>
+          <div id="anim-wmk-res" style="font-size:14px;margin-top:6px;line-height:1.7"></div>
+        </div>
+        <script>
+        (function(){
+          const PFX='anim-wmk-',$=i=>document.getElementById(PFX+i);
+          const ns='http://www.w3.org/2000/svg',sv=$('sv');
+          let st=0;
+          const lbls=['清零 (d_frag = 0)','第 1 轮 (k = 0..15)','第 2 轮 (k = 16..31)'];
+          function el(t,a,txt){const e=document.createElementNS(ns,t);for(const k in a)e.setAttribute(k,a[k]);if(txt!==undefined)e.textContent=txt;sv.appendChild(e);return e}
+          function draw(){
+            sv.innerHTML='';
+            $('sl').value=st;
+            $('lbl').textContent=lbls[st];
+            el('text',{x:24,y:26,fill:'var(--muted)','font-size':12},'A[tile_m, 0..31]（全 1）');
+            for(let p=0;p<2;p++){
+              const act=(st===p+1),done=(st>p+1);
+              el('rect',{x:24+p*72,y:36,width:70,height:64,rx:4,
+                fill:act?'var(--accent-soft)':(done?'var(--good-soft)':'var(--panel)'),
+                stroke:act?'var(--accent)':'var(--line)','stroke-width':act?2.5:1});
+              el('text',{x:59+p*72,y:66,'text-anchor':'middle','font-size':12,fill:act?'var(--accent)':'var(--ink)'},'k='+(p*16)+'..'+(p*16+15));
+              el('text',{x:59+p*72,y:84,'text-anchor':'middle','font-size':11,fill:'var(--muted)'},'16×16');
+            }
+            el('text',{x:210,y:26,fill:'var(--muted)','font-size':12},'B[0..31, tile_n]（全 2）');
+            for(let p=0;p<2;p++){
+              const act=(st===p+1),done=(st>p+1);
+              el('rect',{x:210,y:36+p*68,width:76,height:64,rx:4,
+                fill:act?'var(--accent-soft)':(done?'var(--good-soft)':'var(--panel)'),
+                stroke:act?'var(--accent)':'var(--line)','stroke-width':act?2.5:1});
+              el('text',{x:248,y:66+p*68,'text-anchor':'middle','font-size':12,fill:act?'var(--accent)':'var(--ink)'},'k='+(p*16)+'..'+(p*16+15));
+              el('text',{x:248,y:84+p*68,'text-anchor':'middle','font-size':11,fill:'var(--muted)'},'16×16');
+            }
+            el('text',{x:316,y:106,'text-anchor':'middle','font-size':18,fill:'var(--muted)'},'→');
+            const val=st*32;
+            el('text',{x:350,y:26,fill:'var(--muted)','font-size':12},'D[tile_m, tile_n]（原地累加）');
+            el('rect',{x:350,y:52,width:120,height:108,rx:6,
+              fill:st>0?'var(--amber-soft)':'var(--panel)',
+              stroke:st>0?'var(--amber)':'var(--line)','stroke-width':st>0?2.5:1});
+            el('text',{x:410,y:96,'text-anchor':'middle','font-size':13,'font-weight':'700',fill:'var(--ink)'},'d_frag (16×16)');
+            el('text',{x:410,y:122,'text-anchor':'middle','font-size':16,'font-weight':'700',fill:st>0?'var(--amber)':'var(--muted)'},'每格 = '+val);
+            if(st>0){
+              el('text',{x:410,y:144,'text-anchor':'middle','font-size':11,fill:'var(--muted)'},'本轮 +16×(1×2) = +32');
+            }
+            $('res').innerHTML=st===0?
+              '开始前先执行 <code>fill_fragment(d_frag, 0.0f)</code>，把累加器清零。':
+              '第 '+st+' 轮（<code>k = '+((st-1)*16)+'</code>）：A 块右移、B 块下移，<code>mma_sync</code> 在同一个 <code>d_frag</code> 上做 16×(1×2)=32 的累加，当前每格值为 <strong>'+val+'</strong>。';
+          }
+          $('step').onclick=()=>{st=(st+1)%3;draw()};
+          $('reset').onclick=()=>{st=0;draw()};
+          $('sl').oninput=e=>{st=parseInt(e.target.value,10);draw()};
+          draw();
+        })();
+        </script>
+        </section>
+      </div>
+
+      <div class="blk ch" id="m18-ch4"><h3><span class="chn">4</span>wmma_tiled：shared memory 分块与后续空间</h3>
+        <section class="sub" id="m18-v2"><h4 class="subt">shared 分块 + 任意形状</h4>
+        <ul class="plain">
+          <li><strong>① 改了什么</strong>：
+            一个 block 负责 D 的 <code>128×128</code>，沿 K 每段取 <code>BK = 32</code>。256 个线程（8 个 warp）先把 A 的 <code>128×32</code>、B 的 <code>32×128</code> 用 16 字节向量（<code>uint4</code>，每次搬 8 个 <code>half</code>）读进 shared memory <code>As</code>、<code>Bs</code>（行长非 8 的倍数时退回逐元素读取，越界补 0）；行末多加 <code>WT_PAD = 8</code> 个 <code>half</code>（16 字节）错开 bank conflict，并保持 <code>ldm</code> 仍为 8 的倍数以满足 <code>load_matrix_sync</code> 对齐要求。
+            <br>计算时，8 个 warp 排成 2 行 × 4 列，每个 warp 负责 <code>64×32</code>，持有 <code>acc[4][2]</code> 共 8 个 <code>16×16</code> 累加器，在 <code>kk = 0, 16</code> 两步载入 4 个 <code>a_frag</code> 和 2 个 <code>b_frag</code> 执行 8 次 <code>mma_sync</code>。
+            <br>写回时，整块在界内且 <code>N % 8 == 0</code> 直接 <code>store_matrix_sync</code> 到 D；边界块先存入 <code>Cs[warp_id]</code>（shared），再由 warp 内 32 个线程逐元素判断越界写回。由此支持任意 <code>M、N、K</code>。
+          </li>
+          <li><strong>② 为什么快（推断）</strong>：
+            A 的条带被同一行 4 个 warp 共用，B 的条带被同一列 2 个 warp 共用，全局内存读取大幅减少；warp 内部每个 <code>a_frag</code> 复用 2 次、<code>b_frag</code> 复用 4 次，与 FP32 GEMM 的寄存器分块同一思路。
+          </li>
+          <li><strong>③ 数字</strong>：
+            4096³ 从 <code>7.805 ms</code> 降到 <code>2.064 ms</code>（<code>17.6 → 66.6 TFLOPS</code>，<strong>×3.8</strong>，实测）。
+            <br><strong>寄存器与 local memory（ptxas 实测）</strong>：<code>i / j</code> 循环加上 <code>#pragma unroll</code> 后，编译结果为 <code>0 stack</code>、<code>0 spill</code>、<code>120 regs</code>、<code>27136 B smem</code>；若不展开循环，编译器无法静态确定 <code>acc[4][2]</code> 下标，会把 8 个累加器压入 local memory，产生 <code>256 B stack frame</code>（8 个累加器 × 8 个 float × 4 B）。
+          </li>
+        </ul>
+
+        <p><strong>动画 3 · shared 条带共享高亮</strong>：点选任意 warp（0..7），高亮它负责的 4×2 区域（64×32）以及同行的 4 个 warp 共用的 <code>As</code> 条带、同列的 2 个 warp 共用的 <code>Bs</code> 条带。</p>
+        <p class="sr-only">交互图：8 个 warp 排成 2×4，选中某个 warp 时高亮它对应的 As 行条带（被同行的 4 个 warp 共享）和 Bs 列条带（被同列的 2 个 warp 共享）。</p>
+        <div class="anim" id="anim-wm2-root">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:8px">
+            <span style="font-size:13px;color:var(--muted)">选 warp：</span>
+            <button type="button" data-w="0">warp 0</button>
+            <button type="button" data-w="1">warp 1</button>
+            <button type="button" data-w="2">warp 2</button>
+            <button type="button" data-w="3">warp 3</button>
+            <button type="button" data-w="4">warp 4</button>
+            <button type="button" data-w="5">warp 5</button>
+            <button type="button" data-w="6">warp 6</button>
+            <button type="button" data-w="7">warp 7</button>
+          </div>
+          <svg id="anim-wm2-sv" viewBox="0 0 540 280" width="100%" style="max-width:620px" role="img" aria-label="wmma_tiled shared memory 条带复用"></svg>
+          <div id="anim-wm2-res" style="font-size:14px;margin-top:6px;line-height:1.7"></div>
+        </div>
+        <script>
+        (function(){
+          const PFX='anim-wm2-',$=i=>document.getElementById(PFX+i);
+          const ns='http://www.w3.org/2000/svg',sv=$('sv');
+          let sel=1;
+          function el(t,a,txt){const e=document.createElementNS(ns,t);for(const k in a)e.setAttribute(k,a[k]);if(txt!==undefined)e.textContent=txt;sv.appendChild(e);return e}
+          function draw(){
+            sv.innerHTML='';
+            const wr=Math.floor(sel/4),wc=sel%4;
+            const ax=24,ay=110,bx=150,by=32,dx=150,dy=110;
+            const bw=76,bh=76;
+            el('text',{x:ax,y:ay-8,fill:'var(--muted)','font-size':12},'As (128×32)');
+            for(let r=0;r<2;r++){
+              const hit=(r===wr);
+              el('rect',{x:ax,y:ay+r*bh,width:96,height:bh-4,rx:4,
+                fill:hit?'var(--good-soft)':'var(--panel)',
+                stroke:hit?'var(--good)':'var(--line)','stroke-width':hit?2:1});
+              el('text',{x:ax+48,y:ay+r*bh+bh/2,'text-anchor':'middle','font-size':11.5,fill:hit?'var(--good)':'var(--muted)'},
+                '行 '+(r*64)+'..'+(r*64+63));
+            }
+            el('text',{x:bx,y:by-10,fill:'var(--muted)','font-size':12},'Bs (32×128)');
+            for(let c=0;c<4;c++){
+              const hit=(c===wc);
+              el('rect',{x:bx+c*bw,y:by,width:bw-4,height:56,rx:4,
+                fill:hit?'var(--amber-soft)':'var(--panel)',
+                stroke:hit?'var(--amber)':'var(--line)','stroke-width':hit?2:1});
+              el('text',{x:bx+c*bw+(bw-4)/2,y:by+32,'text-anchor':'middle','font-size':11,fill:hit?'var(--amber)':'var(--muted)'},
+                '列 '+(c*32)+'..'+(c*32+31));
+            }
+            for(let r=0;r<2;r++){
+              for(let c=0;c<4;c++){
+                const w=r*4+c;
+                const me=(w===sel),shareR=(r===wr),shareC=(c===wc);
+                let fill='var(--panel)',st='var(--line)',sw=1;
+                if(shareR||shareC){fill=shareR&&shareC?'var(--accent-soft)':'var(--code-bg)';}
+                if(me){fill='var(--accent-soft)';st='var(--accent)';sw=2.5;}
+                const x=dx+c*bw,y=dy+r*bh;
+                el('rect',{x:x,y:y,width:bw-4,height:bh-4,rx:5,fill:fill,stroke:st,'stroke-width':sw});
+                el('text',{x:x+(bw-4)/2,y:y+bh/2-4,'text-anchor':'middle','font-size':12.5,'font-weight':me?'700':'500',fill:me?'var(--accent)':'var(--ink)'},'warp '+w);
+                el('text',{x:x+(bw-4)/2,y:y+bh/2+13,'text-anchor':'middle','font-size':10.5,fill:'var(--muted)'},'4×2 tiles');
+              }
+            }
+            $('res').innerHTML='选中 <strong>warp '+sel+'</strong>（位于第 '+wr+' 行、第 '+wc+' 列）：它的 4 个 <code>a_frag</code> 来自 <code>As</code> 同一行条带（与同行的 <strong>4 个 warp</strong> 共用），2 个 <code>b_frag</code> 来自 <code>Bs</code> 同一列条带（与同列的 <strong>2 个 warp</strong> 共用）。';
+          }
+          $('root').querySelectorAll('button[data-w]').forEach(b=>{
+            b.onclick=()=>{sel=parseInt(b.getAttribute('data-w'),10);draw()};
+          });
+          draw();
+        })();
+        </script>
+        </section>
+
+        <section class="sub" id="m18-gap"><h4 class="subt">与 cuBLAS 之间约 3.5× 差距的后续空间（推断）</h4>
+        <p><code>wmma_tiled</code> 在 4096³ 上达到 cuBLAS GemmEx 的 28%（66.6 vs 237.1 TFLOPS），剩下约 3.5× 差距主要来自三项未做的优化（推断）：</p>
+        <ul class="plain">
+          <li><strong><code>cp.async</code> 双缓冲</strong>：让全局内存到 shared memory 的异步搬运与当前块的 Tensor Core 计算重叠，藏住长延迟。</li>
+          <li><strong>shared memory swizzle</strong>：用异或重排替代行末 padding，消除 bank conflict 的同时省下额外 shared 空间，提高搬运效率。</li>
+          <li><strong>PTX <code>mma</code> + <code>ldmatrix</code></strong>：绕开 WMMA API 封装，用 <code>ldmatrix</code> 让 warp 协作从 shared 一次加载多个矩阵片段并配合 PTX <code>mma.sync</code>，减少冗余指令并精细控制寄存器分配与流水线调度。</li>
+        </ul>
+        </section>
+      </div>
+
+      <div class="blk ch" id="m18-ch5"><h3><span class="chn">5</span>复习</h3>
+        <section class="sub" id="m18-pit"><h4 class="subt">易错</h4>
+        <ul class="plain">
+          <li>易错：按 threadIdx 直接读写 <code>fragment.x[i]</code> 的特定元素。WMMA 不保证各 lane 持有哪些元素（不同架构分布可变化），fragment 只能整体传给 <code>load / mma / store</code>。</li>
+          <li>易错：把两个 32 混为一谈。<code>threadIdx.x / 32</code> 的 32 是硬件 warp 线程数；<code>wmma_gemm</code> 的 <code>32×32</code> 覆盖范围是 <code>2×2</code> 个 <code>16×16</code> tile 拼出的输出边长。</li>
+          <li>易错：局部累加器数组 <code>acc[4][2]</code> 的访问循环未加 <code>#pragma unroll</code>，编译器会因下标非常量而把整个数组压入 local memory（产生 256 B stack frame）。</li>
+          <li>易错：边界块直接调用 <code>store_matrix_sync</code>。WMMA 要求 <code>ldm</code> 对齐且不带越界掩码，非对齐或越界的边角块必须先写进 shared 缓冲区，再逐元素判断写回全局内存。</li>
+        </ul>
+        </section>
+
+        <section class="sub iv" id="m18-iv"><h4 class="subt">面试要求</h4>
+        <h4>必须会</h4>
+        <ul class="plain">
+          <li>CUDA Core 与 Tensor Core 的区别：同一 kernel 内标量算术走 CUDA Core，<code>mma_sync</code> 走 Tensor Core；FP16 Tensor Core 峰值比 FP32 CUDA Core 高一个数量级（A100 上约 312 vs 19.5 TFLOPS）。</li>
+          <li>WMMA 的 warp 协作模型：fragment 分布在 32 条 lane 中且分布未指定；<code>m16n16k16</code> 各维度的含义以及为什么 K 循环步长是 16。</li>
+          <li><code>wmma_gemm</code> 如何通过 <code>warp_id = threadIdx.x / 32</code> 把 4 个 warp 映射到 <code>2×2</code> 个 16×16 tile。</li>
+        </ul>
+        <h4>应该会</h4>
+        <ul class="plain">
+          <li><code>wmma_tiled</code> 相比 <code>wmma_gemm</code> 快 3.8 倍的来源（shared 分块 + As/Bs 条带跨 warp 共享 + warp 内 4×2 寄存器复用 + 16 字节向量搬运 + padding 消冲突）。</li>
+          <li>为什么 <code>acc[4][2]</code> 不做循环展开会产生 256 B stack frame，以及展开后变为 0 stack / 0 spill / 120 regs 的原因。</li>
+          <li>如何用"shared 中转 + 逐元素越界判断"让 WMMA 支持任意 <code>M、N、K</code>。</li>
+        </ul>
+        <h4>加分</h4>
+        <ul class="plain">
+          <li><code>wmma_tiled</code> 与 cuBLAS GemmEx（237.1 TFLOPS）约 3.5× 差距的来源与优化方向：<code>cp.async</code> 双缓冲、smem swizzle、PTX <code>mma</code> + <code>ldmatrix</code>。</li>
+        </ul>
+        <p class="small muted">三档的含义见<a href="#notes-interview">复习笔记顶部说明</a>。</p>
+        </section>
+      </div>
+
+      <div class="selftest"><h3>自测</h3><ul class="plain">
+        <li>同一个 kernel 里，哪些指令走 CUDA Core、哪些指令走 Tensor Core？WMMA API 解决了什么问题？</li>
+        <li>为什么说 WMMA 的协作单位是 warp 而不是线程？为什么不能直接改 <code>a_frag.x[0]</code> 来做特定位置变换？</li>
+        <li><code>m16n16k16</code> 和 <code>wmma_gemm</code> 里的 <code>32</code> 各自指什么？<code>blockIdx=(1,0), threadIdx.x=75</code> 落在 D 的哪个起点，第二轮 K 循环读 A、B 哪儿？</li>
+        <li><code>wmma_tiled</code> 里 8 个 warp 怎么排列？<code>a_frag</code> 和 <code>b_frag</code> 在 warp 内各被复用几次？shared 里的 <code>As</code> 和 <code>Bs</code> 各被几个 warp 共用？</li>
+        <li><code>WT_PAD = 8</code>（8 个 half）为什么既能错开 bank conflict，又不会破坏 <code>load_matrix_sync</code>？</li>
+        <li><code>wmma_tiled</code> 未展开循环时为何出现 256 B stack frame？加 <code>#pragma unroll</code> 后为什么消除？</li>
+        <li>写回时什么条件满足才能直接 <code>store_matrix_sync</code> 到 D，否则为什么要先写到 <code>Cs[warp_id]</code>？</li>
+        <li><code>wmma_tiled</code> 在 4096³ 达到 66.6 TFLOPS（cuBLAS 的 28%），剩下的约 3.5× 差距主要差在哪三项优化？</li>
+      </ul></div>
+    </article>
