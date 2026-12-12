@@ -1,5 +1,7 @@
 # AI Infra / CUDA 学习项目
 
+[English README](README.md) · [笔记网站](https://hhhhaa19.github.io/ai_infra/)
+
 主线：手写一个 RMSNorm CUDA 算子，一步步把它接进真实的推理路径。
 
 ```
