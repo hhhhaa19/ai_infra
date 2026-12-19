@@ -1,17 +1,21 @@
-// 【练习骨架】带 TODO 的地方要自己写；其余（RAII、读输入、计时、输出）是现成的。写完对照 vla_infer_ref.cu。
-// SmolVLA 部署管线第一步：引擎 B（前缀 → K/V cache）跑一次，引擎 C（一步去噪）+ Euler 更新跑 10 次，得到 50×32 的动作。
-// 引擎 A（视觉）先不接：img_emb 直接用参考数据。写法沿用 src/tensorrt_intro/infer_async.cpp。
+// 【练习骨架】带 TODO 的地方是自己写的部分（1b–1d、2a–2c、3a–3h）；其余（RAII、读输入、计时、输出）是现成的。
+// SmolVLA 完整推理管线：引擎 A（视觉）→ 引擎 B（前缀 → K/V cache）各跑一次，引擎 C（一步去噪）+ Euler 更新跑 10 次，
+// 从 3 路相机图像得到 50×32 的动作。写法沿用 src/tensorrt_intro/infer_async.cpp。
 // 用法（在 Orin 仓库根目录；先 python src/vla/dump_bins.py dump）：
-//   build-orin/vla_infer <prefix.engine> <denoise.engine> [数据目录，默认 data/vla]
-//   例：build-orin/vla_infer build-onnx/vla/prefix_fp16nr.engine build-onnx/vla/denoise_fp16.engine
-// 输出 <数据目录>/actions.bin，然后 python src/vla/dump_bins.py check 和 PyTorch 对答案。
+//   build-orin/vla_infer <vision.engine> <prefix.engine> <denoise.engine> [数据目录，默认 data/vla]
+//   例：build-orin/vla_infer build-onnx/vla/vision_fp16ln.engine build-onnx/vla/prefix_fp16nr.engine \
+//          build-onnx/vla/denoise_fp16.engine
+// 输出 <数据目录>/actions.bin 和 img_emb_out.bin，然后 python src/vla/dump_bins.py check 和 PyTorch 对答案
+// （先查 A 的 img_emb，再查动作）。
 //
-// 一次观测做的事（全在一个 stream 上排队，最后只同步一次）：
-//   H2D：img_emb, lang_tokens, lang_mask, state；noise → x
+// 一次观测做的事（全在一个 stream 上排队，最后只同步一次；整段录成一张 CUDA Graph 回放）：
+//   H2D：pixels, lang_tokens, lang_mask, state；noise → x
+//   A：  pixels → img_emb
 //   B：  (img_emb, lang_tokens, lang_mask, state) → k_cache, v_cache
 //   10 次：C 的 t_emb 指向时间编码表第 i 行；C：(x, t_emb, k_cache, v_cache, lang_mask) → v；x += dt·v
 //   D2H：x → 动作
-// 显存：按张量名分配，同名张量只分配一次——B 输出的 k_cache/v_cache 就是 C 输入的那块显存，引擎之间不拷贝。
+// 显存：按张量名分配，同名张量只分配一次——A 输出的 img_emb 就是 B 输入的那块，B 输出的 k_cache/v_cache 就是 C 输入的那块，
+// 引擎之间不拷贝；先后顺序由同一个 stream 的排队顺序保证。
 #include <NvInfer.h>
 #include <cuda_runtime_api.h>
 #include <algorithm>
@@ -220,11 +224,13 @@ __global__ void eulerStep(float* x, const float* v, float dt, int n) {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 3) {
-        std::cerr << "Usage: vla_infer <prefix.engine> <denoise.engine> [data_dir]\n";
+    // TODO(3a)：参数多一个视觉引擎，放最前面：vla_infer <vision.engine> <prefix.engine> <denoise.engine> [data_dir]
+    //   argc 至少 4；dataDir 改成 argv[4]；Usage 那行字符串一起改。
+    if (argc < 4) {
+        std::cerr << "Usage: vla_infer <vision.engine> <prefix.engine> <denoise.engine> [data_dir]\n";
         return 1;
     }
-    const std::string dataDir = argc > 3 ? argv[3] : "data/vla";
+    const std::string dataDir = argc > 4 ? argv[4] : "data/vla";
     constexpr int numSteps = 10;
     constexpr float dt = -1.0f / numSteps;
 
@@ -234,8 +240,9 @@ int main(int argc, char** argv) {
         std::cerr << "Failed to create runtime\n";
         return 1;
     }
-    Engine prefix, denoise;
-    if (!loadEngine(*runtime, argv[1], prefix) || !loadEngine(*runtime, argv[2], denoise)) {
+    // TODO(3b)：多一个 Engine vision，用 argv[1] 加载；prefix、denoise 改成 argv[2]、argv[3]。
+    Engine vision,prefix, denoise;
+    if (!loadEngine(*runtime, argv[1], vision) || !loadEngine(*runtime, argv[2], prefix) || !loadEngine(*runtime,argv[3],denoise)) {
         return 1;
     }
 
@@ -247,8 +254,10 @@ int main(int argc, char** argv) {
     //   - 没分配过：cudaMalloc，并记下 bytes
     //   想一想：为什么共用之后 B 的输出不需要再拷给 C？
 
+    // TODO(3c)：下面循环的 {&prefix, &denoise} 前面加上 &vision。
+    //   想一想：加了以后运行时会多打印一行 "shared: img_emb"，为什么？哪个引擎先分配、哪个是共用的？
     std::map<std::string, DeviceBuffer> device;
-    for (Engine* e : {&prefix, &denoise}) {
+    for (Engine* e : {&prefix, &denoise,&vision}) {
         for (int i = 0; i < e->engine->getNbIOTensors(); ++i) {          // ① 计数 for：getNbIOTensors() 是个数字
             const char* name = e->engine->getIOTensorName(i);
             const std::size_t bytes = tensorBytes(*e->engine, name);      // ④ 字节数用 std::size_t
@@ -283,7 +292,8 @@ int main(int argc, char** argv) {
     // 2. 绑定地址。
     // TODO(1c)：对两个引擎的每个 I/O 张量调 context->setTensorAddress(name, device.at(name).ptr)，失败就报错退出。
     //   t_emb 这里先绑到 device["t_emb"]，每一步在 runOnce 里再改指向（见下面）。
-   for (Engine* e : {&prefix, &denoise}) {
+    // TODO(3d)：这里同样加上 &vision（A 的 pixels、img_emb 也要绑定地址）。
+   for (Engine* e : {&prefix, &denoise,&vision}) {
         for (int i = 0; i < e->engine->getNbIOTensors(); ++i) {
             const char* name = e->engine->getIOTensorName(i);
             if (!e->context->setTensorAddress(name, device.at(name).ptr)) {
@@ -295,7 +305,10 @@ int main(int argc, char** argv) {
 
 
     // 3. 读输入（锁页内存，H2D 才能真正异步）。
-    const std::vector<std::string> inputNames = {"img_emb", "lang_tokens", "lang_mask", "state"};
+    // TODO(3e)：把 "img_emb" 换成 "pixels"（9,437,184 字节，A 的输入）。
+    //   想一想：img_emb 为什么不再需要从文件读、也不需要 H2D？
+
+    const std::vector<std::string> inputNames = {"pixels","lang_tokens", "lang_mask", "state"};
     std::map<std::string, HostBuffer> host;
     auto loadBin = [&](const std::string& name, std::size_t bytes) -> bool {
         std::vector<char> data;
@@ -329,8 +342,10 @@ int main(int argc, char** argv) {
 
     CudaStream stream;
     CHECK_CUDA(cudaStreamCreate(&stream.stream));
-    CudaEvent evStart, evAfterB, evEnd;
+    // TODO(3f)：多一个 evAfterA，和其他 event 一样 cudaEventCreate。
+    CudaEvent evStart, evAfterA,evAfterB, evEnd;
     CHECK_CUDA(cudaEventCreate(&evStart.event));
+    CHECK_CUDA(cudaEventCreate(&evAfterA.event));
     CHECK_CUDA(cudaEventCreate(&evAfterB.event));
     CHECK_CUDA(cudaEventCreate(&evEnd.event));
 
@@ -371,6 +386,15 @@ int main(int argc, char** argv) {
             }
         }
         cudaMemcpyAsync(x,noise.ptr, noise.bytes,cudaMemcpyDeviceToDevice,stream.stream);
+        // TODO(3f)：在这里（H2D、noise→x 之后，B 之前）排 A：vision.context->enqueueV3，失败就报错 return false；
+        //   然后 cudaEventRecordWithFlags(evAfterA.event, stream.stream, eventFlags)。
+        //   想一想：B 没有显式等 A，凭什么保证 B 读到的是 A 写完的 img_emb？
+        //   答：同一个 stream 里的操作按排队顺序执行，前一个做完后一个才开始；录成 Graph 后这条顺序变成图里的依赖边。
+        if (!vision.context->enqueueV3(stream.stream)) {
+            std::cerr << "Vision enqueue failed\n";
+            return false;
+        }
+        cudaEventRecordWithFlags(evAfterA.event, stream.stream, eventFlags);
         if (!prefix.context->enqueueV3(stream.stream)) {
             std::cerr << "Prefix enqueue failed\n";
             return false;
@@ -407,7 +431,10 @@ int main(int argc, char** argv) {
     CHECK_CUDA(cudaGetLastError());
 
     // CPU 墙钟：排队 + 等 GPU 做完（每次观测同步一次）；GPU 事件：B 和 10 步 C 各花多少。
-    std::vector<double> wallMs, bMs, cMs;
+    // TODO(3g)：计时分三段：aMs = evStart→evAfterA（H2D + A），bMs 改成 evAfterA→evAfterB（只有 B），cMs 不变。
+    //   下面 Graph 那段（gBMs…）同样多一个 gAMs；两处 report 都多一行，标签也改对（"H2D + B" → "B"）。
+    //   Graph 部分不用改录制代码：A 在 runOnce 里，录制时自动进图。
+    std::vector<double> wallMs, aMs, bMs, cMs;
     for (int i = 0; i < repeatCount; ++i) {
         const auto t0 = std::chrono::steady_clock::now();
         if (!runOnce()) {
@@ -417,9 +444,11 @@ int main(int argc, char** argv) {
         CHECK_CUDA(cudaStreamSynchronize(stream.stream));
         const auto t1 = std::chrono::steady_clock::now();
         wallMs.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
-        float b = 0, c = 0;
-        CHECK_CUDA(cudaEventElapsedTime(&b, evStart.event, evAfterB.event));
+        float a = 0, b = 0, c = 0;
+        CHECK_CUDA(cudaEventElapsedTime(&a, evStart.event, evAfterA.event));
+        CHECK_CUDA(cudaEventElapsedTime(&b, evAfterA.event, evAfterB.event));
         CHECK_CUDA(cudaEventElapsedTime(&c, evAfterB.event, evEnd.event));
+        aMs.push_back(a);
         bMs.push_back(b);
         cMs.push_back(c);
     }
@@ -434,9 +463,10 @@ int main(int argc, char** argv) {
         std::cout << label << ": mean " << mean << "  median " << median << "  P95 " << t[p95] << " ms\n";
     };
     std::cout << "Runs: " << warmupCount << " warmup, " << repeatCount << " measured\n";
-    report("Wall (H2D + B + 10x(C + Euler) + D2H + sync)", wallMs);
-    report("GPU  H2D + B                               ", bMs);
-    report("GPU  10x(C + Euler) + D2H                  ", cMs);
+    report("Wall (H2D + A + B + 10x(C + Euler) + D2H + sync)", wallMs);
+    report("GPU  H2D + A                                   ", aMs);
+    report("GPU  B                                         ", bMs);
+    report("GPU  10x(C + Euler) + D2H                      ", cMs);
 
     // ===== TODO(2b)：把一次观测（runOnce）录成 CUDA Graph =====
     // 录制期间 stream 上的操作只记录、不执行，所以 runOnce 里不能有同步、cudaMalloc、CPU 读 GPU 结果（现在都没有）。
@@ -468,16 +498,18 @@ int main(int argc, char** argv) {
     // 照抄上面的计时循环，只把 runOnce() 换成 CHECK_CUDA(cudaGraphLaunch(graphExec.exec, stream.stream));
     // 结果放进下面三个数组。event 只有录制时用 cudaEventRecordExternal 才会成为图里的记录节点（见 eventFlags），
     // 普通 cudaEventRecord 在录制中只表示依赖，回放时不打时间戳，cudaEventElapsedTime 会报 invalid argument。
-    std::vector<double> gWallMs, gBMs, gCMs;
+    std::vector<double> gWallMs, gAMs, gBMs, gCMs;
     for (int i = 0; i < repeatCount; ++i) {
         const auto t0 = std::chrono::steady_clock::now();
         CHECK_CUDA(cudaGraphLaunch(graphExec.exec, stream.stream));
         CHECK_CUDA(cudaStreamSynchronize(stream.stream));
         const auto t1 = std::chrono::steady_clock::now();
         gWallMs.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
-        float b = 0, c = 0;
-        CHECK_CUDA(cudaEventElapsedTime(&b, evStart.event, evAfterB.event));
+        float a = 0, b = 0, c = 0;
+        CHECK_CUDA(cudaEventElapsedTime(&a, evStart.event, evAfterA.event));
+        CHECK_CUDA(cudaEventElapsedTime(&b, evAfterA.event, evAfterB.event));
         CHECK_CUDA(cudaEventElapsedTime(&c, evAfterB.event, evEnd.event));
+        gAMs.push_back(a);
         gBMs.push_back(b);
         gCMs.push_back(c);
     }
@@ -485,12 +517,15 @@ int main(int argc, char** argv) {
 
     if (!gWallMs.empty()) {
         std::cout << "--- with CUDA Graph ---\n";
-        report("Wall (graph launch + sync)                 ", gWallMs);
-        report("GPU  H2D + B                               ", gBMs);
-        report("GPU  10x(C + Euler) + D2H                  ", gCMs);
+        report("Wall (graph launch + sync)                     ", gWallMs);
+        report("GPU  H2D + A                                   ", gAMs);
+        report("GPU  B                                         ", gBMs);
+        report("GPU  10x(C + Euler) + D2H                      ", gCMs);
     }
     // 想一想：Graph 回放时，拷贝输入用的是录制那一刻的 host 指针。真实部署每次观测图像不同，新图像该怎么喂进去？
 
+    // TODO(3h)：写完 actions.bin 后，再把 device.at("img_emb") 用 cudaMemcpy（同步版即可，这里已在计时之外）
+    //   拷到一块 std::vector<char>，写成 dataDir + "/img_emb_out.bin"，给 dump_bins.py check 单独检查 A。
     const std::string outPath = dataDir + "/actions.bin";
     std::ofstream out(outPath, std::ios::binary | std::ios::trunc);
     out.write(static_cast<const char*>(actions.ptr), static_cast<std::streamsize>(actions.bytes));
@@ -505,6 +540,20 @@ int main(int argc, char** argv) {
         std::cout << ' ' << a[j];
     }
     std::cout << "\nSaved " << outPath << '\n';
+
+    // 引擎 A 的输出单独拷回来，给 dump_bins.py check 分层检查（已在计时之外，用同步拷贝即可）。
+    const DeviceBuffer& embDev = device.at("img_emb");
+    std::vector<char> emb(embDev.bytes);
+    CHECK_CUDA(cudaMemcpy(emb.data(), embDev.ptr, embDev.bytes, cudaMemcpyDeviceToHost));
+    const std::string embPath = dataDir + "/img_emb_out.bin";
+    std::ofstream embOut(embPath, std::ios::binary | std::ios::trunc);
+    embOut.write(emb.data(), static_cast<std::streamsize>(emb.size()));
+    embOut.close();
+    if (!embOut) {
+        std::cerr << "Failed to write " << embPath << '\n';
+        return 1;
+    }
+    std::cout << "Saved " << embPath << '\n';
     // stream、event、显存、context、engine、runtime 自动依次清理。
     return 0;
 }
